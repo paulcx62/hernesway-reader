@@ -307,6 +307,8 @@ class Book : public BookHeapHolder {
   HwStatus preloadSegment(uint16_t segId);
   HwStatus loadBlock(uint16_t segId, uint16_t blockId, const detail::CachedBlock** outBlock);
   void     clearBlockCache();
+  // For allocation boundaries that hold no cache-backed references (e.g. saves).
+  void     reclaimForAllocation(uint32_t bytes) { evictIfNeeded(bytes); }
 
   HwStatus getNode(uint32_t nid, const detail::NodeRecord** outNode);
   HwStatus getSharedProg(uint32_t pid, detail::RawProgView* outProg, uint32_t* outBlockKey = nullptr);

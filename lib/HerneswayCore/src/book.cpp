@@ -547,9 +547,7 @@ HwStatus Book::preloadSegment(uint16_t segId) {
   preloadedSeg = detail::SegmentIndex{};
   hasPreloadedSeg = false;
   // Evict older cached blocks to make headroom for the preloaded segment index (without clearing decodedNode!)
-  if (config.blockCacheBytes > 65536u) {
-    evictIfNeeded(config.blockCacheBytes - 65536u);
-  }
+  evictIfNeeded(config.blockCacheBytes);
   HwStatus st = loadSegmentIndexInto(segId, preloadedSeg);
   if (st != HwStatus::Ok) return st;
   hasPreloadedSeg = true;
@@ -567,7 +565,12 @@ HwStatus Book::preloadSegment(uint16_t segId) {
 
 void Book::evictIfNeeded(uint32_t incomingBytes) {
   detail::HeapScope scope(&heap);
-  while (cacheBytesUsed + incomingBytes + decodedNodeBytes > config.blockCacheBytes && !blockCache.empty()) {
+  // Keep total Core heap strictly <= blockCacheBytes + 1 MB (2.00 MB at 1 MB cache),
+  // reserving 128 KB headroom for transient Reading / turnBackCache / restore allocations.
+  const int64_t totalHeapCap = int64_t(config.blockCacheBytes) + (1024LL * 1024LL) - 131072LL;
+  while ((cacheBytesUsed + incomingBytes + decodedNodeBytes > config.blockCacheBytes ||
+          heap.liveBytes + int64_t(incomingBytes) > totalHeapCap) &&
+         !blockCache.empty()) {
     size_t victim = SIZE_MAX;
     uint64_t bestScore = UINT64_MAX;
     for (size_t i = 0; i < blockCache.size(); ++i) {

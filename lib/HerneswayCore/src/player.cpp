@@ -433,15 +433,25 @@ struct EvalScratch {
 
 struct BinBuf {
   HwVec<uint8_t>* out = nullptr;
+  Book* book = nullptr;
+  void ensure(size_t extra) {
+    const size_t required = out->size() + extra;
+    if (required <= out->capacity()) return;
+    const size_t capacity = std::max(required, out->capacity() * 2u);
+    // reserve allocates the new buffer before releasing the old one.
+    if (book) book->reclaimForAllocation(uint32_t(capacity));
+    out->reserve(capacity);
+  }
 
-  void u8(uint8_t v) { out->push_back(v); }
-  void u16(uint16_t v) { out->push_back(uint8_t(v & 0xffu)); out->push_back(uint8_t((v >> 8) & 0xffu)); }
+  void u8(uint8_t v) { ensure(1); out->push_back(v); }
+  void u16(uint16_t v) { ensure(2); out->push_back(uint8_t(v & 0xffu)); out->push_back(uint8_t((v >> 8) & 0xffu)); }
   void u32(uint32_t v) {
+    ensure(4);
     out->push_back(uint8_t(v & 0xffu)); out->push_back(uint8_t((v >> 8) & 0xffu));
     out->push_back(uint8_t((v >> 16) & 0xffu)); out->push_back(uint8_t((v >> 24) & 0xffu));
   }
   void i32(int32_t v) { u32(uint32_t(v)); }
-  void bytes(const uint8_t* p, size_t n) { out->insert(out->end(), p, p + n); }
+  void bytes(const uint8_t* p, size_t n) { ensure(n); out->insert(out->end(), p, p + n); }
   void str16(const HwStr& s) { u16(uint16_t(s.size())); bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
   void str32(const HwStr& s) { u32(uint32_t(s.size())); bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
   void target(const detail::Target& t) { u8(t.kind); u8(t.resumeKind); u16(t.segId); u32(t.id); }
@@ -2329,6 +2339,11 @@ HwStatus choose(Reading* reading, uint32_t choiceId, HwTurnResult* outResult) {
   detail::HeapScope scope(&reading->book->heap);
   ReadingState& cur = reading->st;
   EvalScratch& sc = reading->sc;
+  if (sc.saveBuf.capacity() > 32768u) {
+    HwVec<uint8_t> emptyBuf(detail::HwAllocator<uint8_t>(&reading->book->heap));
+    sc.saveBuf.swap(emptyBuf);
+  }
+  reading->book->reclaimForAllocation(0);
 
   const CachedPage& edge = cur.turnBackCache.back();
   const SavedChoice* chosen = nullptr;
@@ -2515,7 +2530,7 @@ HwStatus saveBinary(const Reading* reading, uint8_t* dst, size_t cap, size_t* ou
   HwVec<uint8_t>& buf = reading->sc.saveBuf;
   buf.clear();
   buf.resize(56, 0);
-  BinBuf payload{&buf};
+  BinBuf payload{&buf, reading->book};
 
   // Persistent state
   payload.u16(uint16_t(st.flags.size()));
