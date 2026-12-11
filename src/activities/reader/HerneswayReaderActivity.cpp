@@ -403,12 +403,11 @@ bool HerneswayReaderActivity::loadBook() {
 HerneswayReaderActivity::~HerneswayReaderActivity() { closeCore(); }
 
 void HerneswayReaderActivity::onExit() {
-  {
-    RenderLock lock(*this);
-    saveProgress();
-  }
+  // The ActivityManager calls onExit with the render lock already held (see
+  // ActivityManager::exitActivity), and that lock is not recursive: taking it
+  // here deadlocked the device on Home. The render task can't run meanwhile.
+  saveProgress();
   ReaderActivity::onExit();
-  RenderLock lock(*this);
   screens.clear();
   closeCore();
 }
