@@ -1,5 +1,6 @@
 #include "HerneswayReaderActivity.h"
 
+#include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <Logging.h>
@@ -771,43 +772,54 @@ void HerneswayReaderActivity::renderBook() {
 
   renderer.clearScreen();
 
-  if (screenIndex > 0) renderer.drawText(SMALL_FONT_ID, x0, y0, runningHead.c_str());
-  renderer.drawLine(x0, screen.ruleY, x1, screen.ruleY);
+  // Everything on this screen. Drawn twice: first inside a prewarm scope, which
+  // only records the glyphs used so an SD-card font loads them in one batch,
+  // then for real. Without this, each glyph is read from SD one at a time.
+  auto drawContents = [&]() {
+    if (screenIndex > 0) renderer.drawText(SMALL_FONT_ID, x0, y0, runningHead.c_str());
+    renderer.drawLine(x0, screen.ruleY, x1, screen.ruleY);
 
-  // Turn-back limit mark: a short bar at the left of the first screen of the
-  // furthest-back page the reader may turn to.
-  if (screenIndex == 0 && !p.canTurnBack && p.pageIndex > 0) {
-    renderer.fillRect(left + 1, y0, 3, lineHeight * 2);
-  }
+    // Turn-back limit mark: a short bar at the left of the first screen of the
+    // furthest-back page the reader may turn to.
+    if (screenIndex == 0 && !p.canTurnBack && p.pageIndex > 0) {
+      renderer.fillRect(left + 1, y0, 3, lineHeight * 2);
+    }
 
-  for (const auto& w : screen.words) {
-    renderer.drawText(fontId, w.x, w.y, w.text.c_str(), true, w.style);
-  }
+    for (const auto& w : screen.words) {
+      renderer.drawText(fontId, w.x, w.y, w.text.c_str(), true, w.style);
+    }
 
-  if (!screen.choiceRows.empty()) {
-    const int ornamentY = screen.choiceRows.front().top - lineHeight / 4;
-    const int mid = (x0 + x1) / 2;
-    renderer.drawLine(mid - 30, ornamentY, mid + 30, ornamentY);
-    for (size_t i = 0; i < screen.choiceRows.size(); i++) {
-      const auto& row = screen.choiceRows[i];
-      const bool selected = static_cast<int>(i) == highlight;
-      if (selected) renderer.fillRect(x0, row.top - 2, x1 - x0, row.height);
-      for (const auto& w : row.words) {
-        renderer.drawText(fontId, w.x, w.y, w.text.c_str(), !selected, w.style);
+    if (!screen.choiceRows.empty()) {
+      const int ornamentY = screen.choiceRows.front().top - lineHeight / 4;
+      const int mid = (x0 + x1) / 2;
+      renderer.drawLine(mid - 30, ornamentY, mid + 30, ornamentY);
+      for (size_t i = 0; i < screen.choiceRows.size(); i++) {
+        const auto& row = screen.choiceRows[i];
+        const bool selected = static_cast<int>(i) == highlight;
+        if (selected) renderer.fillRect(x0, row.top - 2, x1 - x0, row.height);
+        for (const auto& w : row.words) {
+          renderer.drawText(fontId, w.x, w.y, w.text.c_str(), !selected, w.style);
+        }
       }
     }
-  }
 
-  if (!turnNotice.empty()) {
-    const int smallLine = renderer.getLineHeight(SMALL_FONT_ID);
-    const int yFoot = renderer.getScreenHeight() - bottom - smallLine;
-    const auto lines = renderer.wrappedText(SMALL_FONT_ID, turnNotice.c_str(), x1 - x0, 2);
-    int yy = yFoot - static_cast<int>(lines.size() - 1) * smallLine;
-    for (const auto& l : lines) {
-      renderer.drawText(SMALL_FONT_ID, x0, yy, l.c_str());
-      yy += smallLine;
+    if (!turnNotice.empty()) {
+      const int smallLine = renderer.getLineHeight(SMALL_FONT_ID);
+      const int yFoot = renderer.getScreenHeight() - bottom - smallLine;
+      const auto lines = renderer.wrappedText(SMALL_FONT_ID, turnNotice.c_str(), x1 - x0, 2);
+      int yy = yFoot - static_cast<int>(lines.size() - 1) * smallLine;
+      for (const auto& l : lines) {
+        renderer.drawText(SMALL_FONT_ID, x0, yy, l.c_str());
+        yy += smallLine;
+      }
     }
+  };
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    auto scope = fcm->createPrewarmScope();
+    drawContents();
+    scope.endScanAndPrewarm();
   }
+  drawContents();
 
   if (fullRefreshNext) {
     renderer.displayBuffer(HalDisplay::HALF_REFRESH);
