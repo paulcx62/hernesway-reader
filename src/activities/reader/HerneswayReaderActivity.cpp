@@ -187,6 +187,65 @@ void HerneswayReaderActivity::logCb(void*, HwLogLevel level, const char* msg) {
 }
 
 // ---------------------------------------------------------------------------
+// The Core task
+
+void HerneswayReaderActivity::coreTaskMain(void* arg) {
+  auto* self = static_cast<HerneswayReaderActivity*>(arg);
+  for (;;) {
+    xSemaphoreTake(self->coreStart, portMAX_DELAY);
+    if (self->coreQuit) break;
+    self->coreJobFn(self->coreJobArg);
+    xSemaphoreGive(self->coreDone);
+  }
+  xSemaphoreGive(self->coreDone);
+  vTaskSuspend(nullptr);
+}
+
+bool HerneswayReaderActivity::startCoreTask() {
+  if (coreTask) return true;
+  coreMutex = xSemaphoreCreateMutex();
+  coreStart = xSemaphoreCreateBinary();
+  coreDone = xSemaphoreCreateBinary();
+  coreTcb = static_cast<StaticTask_t*>(heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  coreStack = static_cast<StackType_t*>(heap_caps_malloc(CORE_STACK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!coreMutex || !coreStart || !coreDone || !coreTcb || !coreStack) {
+    LOG_ERR(TAG, "Could not set up the Core task");
+    stopCoreTask();
+    return false;
+  }
+  coreQuit = false;
+  coreTask = xTaskCreateStaticPinnedToCore(&HerneswayReaderActivity::coreTaskMain, "HwCore", CORE_STACK_BYTES, this,
+                                           uxTaskPriorityGet(nullptr), coreStack, coreTcb, xPortGetCoreID());
+  if (!coreTask) {
+    LOG_ERR(TAG, "Could not start the Core task");
+    stopCoreTask();
+    return false;
+  }
+  LOG_INF(TAG, "Core task up: %u KB stack in PSRAM", unsigned(CORE_STACK_BYTES / 1024));
+  return true;
+}
+
+void HerneswayReaderActivity::stopCoreTask() {
+  if (coreTask) {
+    xSemaphoreTake(coreMutex, portMAX_DELAY);
+    coreQuit = true;
+    xSemaphoreGive(coreStart);
+    xSemaphoreTake(coreDone, portMAX_DELAY);
+    vTaskDelete(coreTask);
+    coreTask = nullptr;
+    xSemaphoreGive(coreMutex);
+  }
+  if (coreStack) heap_caps_free(coreStack);
+  if (coreTcb) heap_caps_free(coreTcb);
+  coreStack = nullptr;
+  coreTcb = nullptr;
+  if (coreDone) vSemaphoreDelete(coreDone);
+  if (coreStart) vSemaphoreDelete(coreStart);
+  if (coreMutex) vSemaphoreDelete(coreMutex);
+  coreDone = coreStart = coreMutex = nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Book and reading lifecycle
 
 std::string HerneswayReaderActivity::savePath() const { return std::string(READINGS_DIR) + "/" + bookId + ".hws2"; }
@@ -198,6 +257,8 @@ bool HerneswayReaderActivity::openCore() {
   }
   savedExtmemThreshold = EXTMEM_THRESHOLD_DEFAULT;
   heap_caps_malloc_extmem_enable(EXTMEM_THRESHOLD_OPEN);
+
+  if (!startCoreTask()) return false;
 
   platform.userData = this;
   platform.readBytes = &HerneswayReaderActivity::readBytesCb;
@@ -213,14 +274,15 @@ bool HerneswayReaderActivity::openCore() {
   cfg.enableDiagnostics = true;  // block counts for the per-turn log
 
   const uint32_t t0 = millis();
-  const HwStatus st = openBook(platform, cfg, &book);
+  HwStatus st = HwStatus::ErrInternal;
+  onCore([&] { st = openBook(platform, cfg, &book); });
   if (st != HwStatus::Ok) {
     LOG_ERR(TAG, "openBook failed: %d", int(st));
     book = nullptr;
     return false;
   }
   HwBookInfo info{};
-  bookInfo(book, &info);
+  onCore([&] { bookInfo(book, &info); });
   bookId = view(info.bookId);
   title = "Hernesway";
   LOG_INF(TAG, "Opened %s (%s), %u segments, resident %u B, %s, in %u ms", bookId.c_str(),
@@ -231,13 +293,14 @@ bool HerneswayReaderActivity::openCore() {
 
 void HerneswayReaderActivity::closeCore() {
   if (reading) {
-    closeReading(reading);
+    onCore([&] { closeReading(reading); });
     reading = nullptr;
   }
   if (book) {
-    closeBook(book);
+    onCore([&] { closeBook(book); });
     book = nullptr;
   }
+  stopCoreTask();
   if (bookFile.isOpen()) bookFile.close();
   if (savedExtmemThreshold) {
     heap_caps_malloc_extmem_enable(savedExtmemThreshold);
@@ -262,11 +325,11 @@ void HerneswayReaderActivity::restoreOrStart() {
       }
       f.close();
       HwStatus st = HwStatus::ErrIo;
-      if (buf && got == len) st = restoreBinary(book, buf, len, &reading);
+      if (buf && got == len) onCore([&] { st = restoreBinary(book, buf, len, &reading); });
       heap_caps_free(buf);
       if (st == HwStatus::Ok) {
         HwPageView p{};
-        currentPage(reading, &p);
+        onCore([&] { currentPage(reading, &p); });
         LOG_INF(TAG, "Restored reading at page %u (day %u)", unsigned(p.pageIndex), p.header.day);
         return;
       }
@@ -280,7 +343,8 @@ void HerneswayReaderActivity::restoreOrStart() {
   }
   char readingId[24];
   std::snprintf(readingId, sizeof(readingId), "x4-%08lx", static_cast<unsigned long>(esp_random()));
-  const HwStatus st = newReading(book, computeIdentitySeedUtf8(readingId, std::strlen(readingId)), &reading);
+  HwStatus st = HwStatus::ErrInternal;
+  onCore([&] { st = newReading(book, computeIdentitySeedUtf8(readingId, std::strlen(readingId)), &reading); });
   if (st != HwStatus::Ok) {
     LOG_ERR(TAG, "newReading failed: %d", int(st));
     reading = nullptr;
@@ -293,7 +357,9 @@ void HerneswayReaderActivity::restoreOrStart() {
 void HerneswayReaderActivity::saveProgress() {
   if (!reading) return;
   size_t need = 0;
-  if (saveBinary(reading, nullptr, 0, &need) != HwStatus::Ok || need == 0) {
+  HwStatus sizeSt = HwStatus::ErrInternal;
+  onCore([&] { sizeSt = saveBinary(reading, nullptr, 0, &need); });
+  if (sizeSt != HwStatus::Ok || need == 0) {
     LOG_ERR(TAG, "Could not size the save");
     return;
   }
@@ -303,7 +369,8 @@ void HerneswayReaderActivity::saveProgress() {
     return;
   }
   size_t written = 0;
-  bool ok = saveBinary(reading, buf, need, &written) == HwStatus::Ok;
+  bool ok = false;
+  onCore([&] { ok = saveBinary(reading, buf, need, &written) == HwStatus::Ok; });
   if (ok) {
     Storage.mkdir(READINGS_DIR);
     const std::string path = savePath();
@@ -351,7 +418,10 @@ void HerneswayReaderActivity::applyInitialOrientation() { renderer.setOrientatio
 // Page helpers
 
 bool HerneswayReaderActivity::page(HwPageView& out) const {
-  return reading && currentPage(reading, &out) == HwStatus::Ok;
+  if (!reading) return false;
+  HwStatus st = HwStatus::ErrInternal;
+  onCore([&] { st = currentPage(reading, &out); });
+  return st == HwStatus::Ok;
 }
 
 int HerneswayReaderActivity::availableChoices(const HwPageView& p) const {
@@ -496,11 +566,16 @@ int HerneswayReaderActivity::choiceRowAt(const int x, const int y) const {
 void HerneswayReaderActivity::logTurn(const char* what, const uint32_t fromPage, const uint32_t ms,
                                       const uint32_t pages) {
   HwDiagnostics d{};
-  getDiagnostics(book, &d);
+  onCore([&] { getDiagnostics(book, &d); });
   LOG_INF(TAG, "%s from page %u: %u ms, %u page(s), %u blocks/%u B read | core %u KB (peak %u KB), cache %u KB",
           what, unsigned(fromPage), unsigned(ms), unsigned(pages), unsigned(d.lastTurnBlockReads),
           unsigned(d.lastTurnBytesRead), unsigned(coreLiveBytes / 1024), unsigned(corePeakBytes / 1024),
           unsigned(d.cacheBytesUsed / 1024));
+  if (coreTask) {
+    const unsigned freeMin = unsigned(uxTaskGetStackHighWaterMark(coreTask));
+    LOG_INF(TAG, "Core stack: peak %u of %u KB", unsigned((CORE_STACK_BYTES - freeMin) / 1024),
+            unsigned(CORE_STACK_BYTES / 1024));
+  }
   LOG_INF(TAG, "Mem: internal free %u, min %u, largest %u | PSRAM free %u, largest %u",
           unsigned(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
           unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
@@ -516,7 +591,8 @@ void HerneswayReaderActivity::takeChoice(const uint32_t choiceId) {
   const bool real = availableChoices(p) >= 2;
   HwTurnResult tr{};
   const uint32_t t0 = millis();
-  const HwStatus st = choose(reading, choiceId, &tr);
+  HwStatus st = HwStatus::ErrInternal;
+  onCore([&] { st = choose(reading, choiceId, &tr); });
   const uint32_t ms = millis() - t0;
   highlight = -1;
   if (st != HwStatus::Ok) {
@@ -549,7 +625,9 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
     if (!onLastScreen()) {
       screenIndex++;
     } else if (!p.atEdge) {
-      if (turnForward(reading) != HwStatus::Ok) return false;
+      HwStatus fs = HwStatus::ErrInternal;
+      onCore([&] { fs = turnForward(reading); });
+      if (fs != HwStatus::Ok) return false;
       screenIndex = 0;
       laidOutPending = true;
     } else if (p.complete) {
@@ -567,7 +645,11 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
   } else {
     if (screenIndex > 0) {
       screenIndex--;
-    } else if (p.canTurnBack && turnBack(reading) == HwStatus::Ok) {
+    } else if (p.canTurnBack && [&] {
+                 HwStatus bs = HwStatus::ErrInternal;
+                 onCore([&] { bs = turnBack(reading); });
+                 return bs == HwStatus::Ok;
+               }()) {
       laidOutPending = true;
       screenToLastOnLayout = true;
     } else {

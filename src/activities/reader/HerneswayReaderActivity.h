@@ -1,10 +1,14 @@
 #pragma once
 
 #include <EpdFontFamily.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <HalStorage.h>
 #include <hernesway/core.h>
 
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "ReaderActivity.h"
@@ -41,6 +45,42 @@ class HerneswayReaderActivity final : public ReaderActivity {
   hernesway::Reading* reading = nullptr;
   std::string bookId;
   std::string title;
+
+  // Core runs on its own task with a large stack in PSRAM: a turn can need
+  // 40 KB or more of stack, far beyond the main loop task's 24 KB, and
+  // internal RAM is too tight to grow that. Every Core call goes through onCore().
+  static constexpr uint32_t CORE_STACK_BYTES = 128u * 1024u;
+  mutable TaskHandle_t coreTask = nullptr;
+  StaticTask_t* coreTcb = nullptr;
+  StackType_t* coreStack = nullptr;
+  mutable SemaphoreHandle_t coreMutex = nullptr;
+  mutable SemaphoreHandle_t coreStart = nullptr;
+  mutable SemaphoreHandle_t coreDone = nullptr;
+  mutable void (*coreJobFn)(void*) = nullptr;
+  mutable void* coreJobArg = nullptr;
+  mutable bool coreQuit = false;
+  static void coreTaskMain(void* self);
+  bool startCoreTask();
+  void stopCoreTask();
+  template <typename F>
+  static void coreTrampoline(void* f) {
+    (*static_cast<F*>(f))();
+  }
+  // Runs f on the Core task and waits for it (runs inline if the task is not up).
+  template <typename F>
+  void onCore(F&& f) const {
+    if (!coreTask) {
+      f();
+      return;
+    }
+    xSemaphoreTake(coreMutex, portMAX_DELAY);
+    using Fn = std::remove_reference_t<F>;
+    coreJobFn = &HerneswayReaderActivity::coreTrampoline<Fn>;
+    coreJobArg = const_cast<void*>(static_cast<const void*>(&f));
+    xSemaphoreGive(coreStart);
+    xSemaphoreTake(coreDone, portMAX_DELAY);
+    xSemaphoreGive(coreMutex);
+  }
 
   // Core heap accounting (all Core allocations go through the platform hooks).
   size_t coreLiveBytes = 0;
