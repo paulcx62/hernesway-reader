@@ -373,8 +373,9 @@ void pow2523(gf o, const gf i) {
   set25519(o, c);
 }
 
-void addPt(gf p[4], gf q[4]) {
-  gf a, b, c, d, t, e, f, g, h;
+void addPt(gf p[4], gf q[4], gf tmp[9]) {
+  gf& a = tmp[0]; gf& b = tmp[1]; gf& c = tmp[2]; gf& d = tmp[3];
+  gf& t = tmp[4]; gf& e = tmp[5]; gf& f = tmp[6]; gf& g = tmp[7]; gf& h = tmp[8];
   Z(a, p[1], p[0]); Z(t, q[1], q[0]); M(a, a, t);
   A(b, p[0], p[1]); A(t, q[0], q[1]); M(b, b, t);
   M(c, p[3], q[3]); M(c, c, D2_ED);
@@ -387,8 +388,8 @@ void cswapPt(gf p[4], gf q[4], uint8_t b) {
   for (int i = 0; i < 4; ++i) sel25519(p[i], q[i], b);
 }
 
-void packPt(uint8_t r[32], gf p[4]) {
-  gf tx, ty, zi;
+void packPt(uint8_t r[32], gf p[4], gf tmp[9]) {
+  gf& tx = tmp[0]; gf& ty = tmp[1]; gf& zi = tmp[2];
   inv25519(zi, p[2]);
   M(tx, p[0], zi);
   M(ty, p[1], zi);
@@ -396,25 +397,25 @@ void packPt(uint8_t r[32], gf p[4]) {
   r[31] ^= uint8_t(par25519(tx) << 7);
 }
 
-void scalarmultPt(gf p[4], gf q[4], const uint8_t s[32]) {
+void scalarmultPt(gf p[4], gf q[4], const uint8_t s[32], gf tmp[9]) {
   set25519(p[0], GF0); set25519(p[1], GF1); set25519(p[2], GF1); set25519(p[3], GF0);
   for (int i = 255; i >= 0; --i) {
     uint8_t b = (s[i / 8] >> (i & 7)) & 1;
     cswapPt(p, q, b);
-    addPt(q, p);
-    addPt(p, p);
+    addPt(q, p, tmp);
+    addPt(p, p, tmp);
     cswapPt(p, q, b);
   }
 }
 
-void scalarbasePt(gf p[4], const uint8_t s[32]) {
-  gf q[4];
+void scalarbasePt(gf p[4], gf q[4], const uint8_t s[32], gf tmp[9]) {
   set25519(q[0], X_ED); set25519(q[1], Y_ED); set25519(q[2], GF1); M(q[3], X_ED, Y_ED);
-  scalarmultPt(p, q, s);
+  scalarmultPt(p, q, s, tmp);
 }
 
-int unpacknegPt(gf r[4], const uint8_t p[32]) {
-  gf t, chk, num, den, den2, den4, den6;
+int unpacknegPt(gf r[4], const uint8_t p[32], gf tmp[9]) {
+  gf& t = tmp[0]; gf& chk = tmp[1]; gf& num = tmp[2]; gf& den = tmp[3];
+  gf& den2 = tmp[4]; gf& den4 = tmp[5]; gf& den6 = tmp[6];
   set25519(r[2], GF1);
   unpack25519(r[1], p);
   S(num, r[1]);
@@ -472,8 +473,7 @@ void modL(uint8_t r[32], int64_t x[64]) {
   }
 }
 
-void reduce64(uint8_t r[64]) {
-  int64_t x[64];
+void reduce64(uint8_t r[64], int64_t x[64]) {
   for (int i = 0; i < 64; ++i) x[i] = r[i];
   for (int i = 0; i < 64; ++i) r[i] = 0;
   modL(r, x);
@@ -482,13 +482,14 @@ void reduce64(uint8_t r[64]) {
 }  // namespace
 
 bool ed25519Verify(
-    const uint8_t* msg,
-    size_t         msgLen,
-    const uint8_t  sig64[64],
-    const uint8_t  pubKey32[32]) {
+    const uint8_t*  msg,
+    size_t          msgLen,
+    const uint8_t   sig64[64],
+    const uint8_t   pubKey32[32],
+    Ed25519Scratch* sc) {
+  if (!sc) return false;
   // Reject non-canonical S >= L (RFC 8032 §5.1.7)
   if ((sig64[63] & 0xe0u) != 0) {
-    // Check strictly S < L
     bool less = false;
     for (int i = 31; i >= 0; --i) {
       if (sig64[32 + i] < L_ED[i]) { less = true; break; }
@@ -496,26 +497,23 @@ bool ed25519Verify(
     }
     if (!less) return false;
   }
-  gf p[4], q[4];
-  if (unpacknegPt(q, pubKey32) != 0) return false;
+  if (unpacknegPt(sc->q, pubKey32, sc->tmp) != 0) return false;
 
-  uint8_t h[64];
   Sha512 ctx;
   ctx.init();
   ctx.update(sig64, 32);
   ctx.update(pubKey32, 32);
   ctx.update(msg, msgLen);
-  ctx.finish(h);
-  reduce64(h);
+  ctx.finish(sc->h);
+  reduce64(sc->h, sc->modx);
 
-  scalarmultPt(p, q, h);
-  scalarbasePt(q, sig64 + 32);
-  addPt(p, q);
-  uint8_t t[32];
-  packPt(t, p);
+  scalarmultPt(sc->p, sc->q, sc->h, sc->tmp);
+  scalarbasePt(sc->q, sc->q2, sig64 + 32, sc->tmp);
+  addPt(sc->p, sc->q, sc->tmp);
+  packPt(sc->t, sc->p, sc->tmp);
 
   uint32_t diff = 0;
-  for (int i = 0; i < 32; ++i) diff |= (t[i] ^ sig64[i]);
+  for (int i = 0; i < 32; ++i) diff |= (sc->t[i] ^ sig64[i]);
   return diff == 0;
 }
 
@@ -560,85 +558,75 @@ struct BitReader {
   }
 };
 
-struct HuffTable {
-  static constexpr int FAST_BITS = 9;
-  static constexpr int FAST_MASK = (1 << FAST_BITS) - 1;
-  uint16_t count[16];
-  uint16_t sym[288];
-  uint16_t fast[1 << FAST_BITS]; // (sym << 4) | len, or 0 if len > FAST_BITS / invalid
-
-  static inline uint32_t revBits(uint32_t v, int bits) noexcept {
-    uint32_t r = 0;
-    for (int i = 0; i < bits; ++i) { r = (r << 1) | (v & 1u); v >>= 1; }
-    return r;
+static bool huffBuild(InflateScratch::HuffBuf& hb, const uint8_t* lengths, int numSyms) {
+  static constexpr int FAST_BITS = InflateScratch::FAST_BITS;
+  for (int i = 0; i < 16; ++i) hb.count[i] = 0;
+  for (int i = 0; i < (1 << FAST_BITS); ++i) hb.fast[i] = 0;
+  for (int i = 0; i < numSyms; ++i) {
+    if (lengths[i] >= 16) return false;
+    hb.count[lengths[i]]++;
   }
-
-  bool build(const uint8_t* lengths, int numSyms) {
-    for (int i = 0; i < 16; ++i) count[i] = 0;
-    for (int i = 0; i < (1 << FAST_BITS); ++i) fast[i] = 0;
-    for (int i = 0; i < numSyms; ++i) {
-      if (lengths[i] >= 16) return false;
-      count[lengths[i]]++;
-    }
-    count[0] = 0;
-    uint16_t offs[16];
-    offs[0] = 0;
-    uint32_t total = 0;
-    for (int i = 1; i < 16; ++i) {
-      offs[i] = uint16_t(total);
-      total += count[i];
-    }
-    if (total > 288) return false;
-    uint16_t nextCode[16];
-    uint32_t code = 0;
-    for (int i = 1; i < 16; ++i) {
-      code = (code + count[i - 1]) << 1;
-      nextCode[i] = uint16_t(code);
-    }
-    for (int i = 0; i < numSyms; ++i) {
-      int len = lengths[i];
-      if (len != 0) {
-        sym[offs[len]++] = uint16_t(i);
-        uint32_t c = nextCode[len]++;
-        if (len <= FAST_BITS) {
-          uint32_t rc = revBits(c, len);
-          uint16_t entry = uint16_t((uint32_t(i) << 4) | uint32_t(len));
-          for (uint32_t k = rc; k < (1u << FAST_BITS); k += (1u << len)) {
-            fast[k] = entry;
-          }
+  hb.count[0] = 0;
+  uint16_t offs[16];
+  offs[0] = 0;
+  uint32_t total = 0;
+  for (int i = 1; i < 16; ++i) {
+    offs[i] = uint16_t(total);
+    total += hb.count[i];
+  }
+  if (total > 288) return false;
+  uint16_t nextCode[16];
+  uint32_t code = 0;
+  for (int i = 1; i < 16; ++i) {
+    code = (code + hb.count[i - 1]) << 1;
+    nextCode[i] = uint16_t(code);
+  }
+  for (int i = 0; i < numSyms; ++i) {
+    int len = lengths[i];
+    if (len != 0) {
+      hb.sym[offs[len]++] = uint16_t(i);
+      uint32_t c = nextCode[len]++;
+      if (len <= FAST_BITS) {
+        uint32_t r = 0, v = c;
+        for (int b = 0; b < len; ++b) { r = (r << 1) | (v & 1u); v >>= 1; }
+        uint16_t entry = uint16_t((uint32_t(i) << 4) | uint32_t(len));
+        for (uint32_t k = r; k < (1u << FAST_BITS); k += (1u << len)) {
+          hb.fast[k] = entry;
         }
       }
     }
+  }
+  return true;
+}
+
+static inline bool huffDecode(const InflateScratch::HuffBuf& hb, BitReader& br, int* outSym) noexcept {
+  static constexpr int FAST_BITS = InflateScratch::FAST_BITS;
+  static constexpr int FAST_MASK = (1 << FAST_BITS) - 1;
+  if (br.bitCnt < FAST_BITS) br.refill();
+  uint16_t entry = hb.fast[br.bitBuf & FAST_MASK];
+  int flen = entry & 15;
+  if (flen != 0 && br.bitCnt >= flen) {
+    br.bitBuf >>= flen;
+    br.bitCnt -= flen;
+    *outSym = entry >> 4;
     return true;
   }
-
-  inline bool decode(BitReader& br, int* outSym) const noexcept {
-    if (br.bitCnt < FAST_BITS) br.refill();
-    uint16_t entry = fast[br.bitBuf & FAST_MASK];
-    int flen = entry & 15;
-    if (flen != 0 && br.bitCnt >= flen) {
-      br.bitBuf >>= flen;
-      br.bitCnt -= flen;
-      *outSym = entry >> 4;
+  int code = 0, first = 0, index = 0;
+  for (int len = 1; len <= 15; ++len) {
+    uint32_t bit = 0;
+    if (!br.readBits(1, &bit)) return false;
+    code |= int(bit);
+    int cnt = hb.count[len];
+    if (code - cnt < first) {
+      *outSym = hb.sym[index + (code - first)];
       return true;
     }
-    int code = 0, first = 0, index = 0;
-    for (int len = 1; len <= 15; ++len) {
-      uint32_t bit = 0;
-      if (!br.readBits(1, &bit)) return false;
-      code |= int(bit);
-      int cnt = count[len];
-      if (code - cnt < first) {
-        *outSym = sym[index + (code - first)];
-        return true;
-      }
-      index += cnt;
-      first = (first + cnt) << 1;
-      code <<= 1;
-    }
-    return false;
+    index += cnt;
+    first = (first + cnt) << 1;
+    code <<= 1;
   }
-};
+  return false;
+}
 
 static constexpr uint16_t LEN_BASE[29] = {
   3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258
@@ -660,11 +648,13 @@ static constexpr uint8_t CL_ORDER[19] = {
 }  // namespace
 
 bool inflateRaw(
-    const uint8_t* src,
-    size_t         srcLen,
-    uint8_t*       dst,
-    size_t         dstCap,
-    size_t*        outWritten) {
+    const uint8_t*  src,
+    size_t          srcLen,
+    uint8_t*        dst,
+    size_t          dstCap,
+    size_t*         outWritten,
+    InflateScratch* sc) {
+  if (!sc) return false;
   BitReader br{src, srcLen, 0, 0, 0};
   size_t outPos = 0;
 
@@ -687,16 +677,17 @@ bool inflateRaw(
         dst[outPos++] = uint8_t(b);
       }
     } else if (btype == 1 || btype == 2) {
-      HuffTable litTable, distTable;
+      InflateScratch::HuffBuf& litTable = sc->litTable;
+      InflateScratch::HuffBuf& distTable = sc->distTable;
       if (btype == 1) {
-        uint8_t ll[288];
+        uint8_t* ll = sc->lengths;
         for (int i = 0; i < 144; ++i) ll[i] = 8;
         for (int i = 144; i < 256; ++i) ll[i] = 9;
         for (int i = 256; i < 280; ++i) ll[i] = 7;
         for (int i = 280; i < 288; ++i) ll[i] = 8;
-        uint8_t dl[32];
+        uint8_t* dl = sc->lengths + 288;
         for (int i = 0; i < 32; ++i) dl[i] = 5;
-        if (!litTable.build(ll, 288) || !distTable.build(dl, 32)) return false;
+        if (!huffBuild(litTable, ll, 288) || !huffBuild(distTable, dl, 32)) return false;
       } else {
         uint32_t hlit = 0, hdist = 0, hclen = 0;
         if (!br.readBits(5, &hlit) || !br.readBits(5, &hdist) || !br.readBits(4, &hclen)) return false;
@@ -708,14 +699,14 @@ bool inflateRaw(
           if (!br.readBits(3, &v)) return false;
           clLens[CL_ORDER[i]] = uint8_t(v);
         }
-        HuffTable clTable;
-        if (!clTable.build(clLens, 19)) return false;
-        uint8_t lengths[320];
+        // Reuse litTable storage for clTable before building litTable!
+        if (!huffBuild(litTable, clLens, 19)) return false;
+        uint8_t* lengths = sc->lengths;
         uint32_t total = hlit + hdist;
         uint32_t idx = 0;
         while (idx < total) {
           int sym = 0;
-          if (!clTable.decode(br, &sym)) return false;
+          if (!huffDecode(litTable, br, &sym)) return false;
           if (sym < 16) {
             lengths[idx++] = uint8_t(sym);
           } else {
@@ -738,12 +729,12 @@ bool inflateRaw(
             for (uint32_t k = 0; k < rep; ++k) lengths[idx++] = val;
           }
         }
-        if (!litTable.build(lengths, int(hlit)) || !distTable.build(lengths + hlit, int(hdist))) return false;
+        if (!huffBuild(litTable, lengths, int(hlit)) || !huffBuild(distTable, lengths + hlit, int(hdist))) return false;
       }
 
       for (;;) {
         int sym = 0;
-        if (!litTable.decode(br, &sym)) return false;
+        if (!huffDecode(litTable, br, &sym)) return false;
         if (sym < 256) {
           if (outPos >= dstCap) return false;
           dst[outPos++] = uint8_t(sym);
@@ -756,7 +747,7 @@ bool inflateRaw(
           if (LEN_EXTRA[li] && !br.readBits(LEN_EXTRA[li], &extra)) return false;
           size_t matchLen = LEN_BASE[li] + extra;
           int dsym = 0;
-          if (!distTable.decode(br, &dsym) || dsym < 0 || dsym >= 30) return false;
+          if (!huffDecode(distTable, br, &dsym) || dsym < 0 || dsym >= 30) return false;
           uint32_t dextra = 0;
           if (DIST_EXTRA[dsym] && !br.readBits(DIST_EXTRA[dsym], &dextra)) return false;
           size_t dist = DIST_BASE[dsym] + dextra;

@@ -222,6 +222,13 @@ struct EvalScratch {
   GuardEntry m2Guards[MAX_GUARDS] = {};
   uint32_t   m2GuardCnt = 0;
 
+  // S3.9: Reading-owned reusable VM operand stack (2 KB) + bounded expression recursion depth
+  static constexpr uint32_t MAX_EVAL_DEPTH = 16u;
+  static constexpr uint32_t VM_STACK_CAP   = 512u;
+  int32_t  vmStack[VM_STACK_CAP] = {};
+  uint32_t vmSp      = 0;
+  uint32_t evalDepth = 0;
+
   void clearM2Memo() noexcept {
     m2Memo.clear();
     m2ClkGen = 1u;
@@ -613,11 +620,24 @@ struct EvalCtx {
     }
   }
 
+  struct EvalScope {
+    EvalScratch* sc;
+    uint32_t savedSp;
+    EvalScope(EvalScratch* s, uint32_t base) noexcept : sc(s), savedSp(base) { sc->evalDepth++; }
+    ~EvalScope() noexcept { sc->vmSp = savedSp; sc->evalDepth--; }
+  };
+
   HwStatus evalProgramPtr(detail::ProgView code, bool hasClockOverride, int32_t clockOverride, int32_t* outVal) {
     if (code.len > book->limitProgLen) return HwStatus::ErrProgramLimit;
-    int64_t stack[128];
+    if (sc->evalDepth >= EvalScratch::MAX_EVAL_DEPTH) return HwStatus::ErrStackError;
+    const uint32_t baseSp = sc->vmSp;
+    if (baseSp >= EvalScratch::VM_STACK_CAP) return HwStatus::ErrStackError;
+    EvalScope guard(sc, baseSp);
+    int32_t* const stack = sc->vmStack + baseSp;
     uint32_t sp = 0;
-    const uint32_t maxStack = book->limitStack < 128 ? book->limitStack : 128;
+    const uint32_t avail = EvalScratch::VM_STACK_CAP - baseSp;
+    const uint32_t lim = book->limitStack < 128u ? book->limitStack : 128u;
+    const uint32_t maxStack = lim < avail ? lim : avail;
 
     for (uint32_t pc = 0; pc < code.len; ++pc) {
       const detail::Instruction& ins = code.data[pc];
@@ -633,6 +653,7 @@ struct EvalCtx {
             stack[sp++] = clockOverride;
           } else {
             int32_t v = 0;
+            sc->vmSp = baseSp + sp;
             HwStatus res = readCounter(cid, &v);
             if (res != HwStatus::Ok) return res;
             stack[sp++] = v;
@@ -681,9 +702,9 @@ struct EvalCtx {
         }
         default: {
           if (sp < 2) return HwStatus::ErrStackError;
-          int64_t r = stack[--sp];
-          int64_t l = stack[--sp];
-          int64_t res = 0;
+          int32_t r = stack[--sp];
+          int32_t l = stack[--sp];
+          int32_t res = 0;
           switch (ins.op) {
             case detail::Op::Eq: res = (l == r) ? 1 : 0; break;
             case detail::Op::Ne: res = (l != r) ? 1 : 0; break;
@@ -701,7 +722,7 @@ struct EvalCtx {
       }
     }
     if (sp != 1) return HwStatus::ErrStackError;
-    *outVal = int32_t(stack[0]);
+    *outVal = stack[0];
     return HwStatus::Ok;
   }
 
@@ -719,9 +740,15 @@ struct EvalCtx {
 
   HwStatus evalRawBytecode(detail::RawProgView code, bool hasClockOverride, int32_t clockOverride, int32_t* outVal) {
     if (code.instCnt > book->limitProgLen) return HwStatus::ErrProgramLimit;
+    if (sc->evalDepth >= EvalScratch::MAX_EVAL_DEPTH) return HwStatus::ErrStackError;
+    struct DepthGuard {
+      EvalScratch* s;
+      explicit DepthGuard(EvalScratch* x) noexcept : s(x) { s->evalDepth++; }
+      ~DepthGuard() noexcept { s->evalDepth--; }
+    } depthGuard(sc);
     int32_t stack[128];
     int32_t* sp = stack;
-    const uint32_t maxStack = book->limitStack < 128 ? book->limitStack : 128;
+    const uint32_t maxStack = book->limitStack < 128u ? book->limitStack : 128u;
     const int32_t* const spEnd = stack + maxStack;
 
     const uint8_t* p = code.data;

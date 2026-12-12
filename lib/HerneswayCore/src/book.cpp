@@ -59,21 +59,16 @@ void compileShortCircuitProg(
     size_t rawLen,
     uint32_t instCnt,
     uint32_t persistentCount,
+    Book::WorkScratch::ShortCircuit* sc,
     detail::HwVec<uint8_t>& out) {
-  if (instCnt < 12u || instCnt > 512u || rawLen == 0) {
+  if (!sc || instCnt < 12u || instCnt > 512u || rawLen == 0) {
     out.insert(out.end(), raw, raw + rawLen);
     return;
   }
-  struct ScNode {
-    uint16_t byteOff;
-    uint16_t byteLen;
-    uint8_t  op;
-    int16_t  left;
-    int16_t  right;
-    uint16_t cost;
-  };
-  ScNode nodes[512];
-  int16_t st[256];
+  using ScNode = Book::WorkScratch::ShortCircuit::ScNode;
+  using Frame  = Book::WorkScratch::ShortCircuit::Frame;
+  ScNode* nodes = sc->nodes;
+  int16_t* st   = sc->st;
   uint32_t sp = 0;
   bool hasAndOr = false;
 
@@ -140,10 +135,9 @@ void compileShortCircuitProg(
   size_t outStart = out.size();
   // Explicit iterative post-order / short-circuit emitter (no recursion stack risk!)
   // Opcodes: 19=AndJz8(u8), 20=OrJnz8(u8), 21=ToBool, 22=AndJz16(u16), 23=OrJnz16(u16)
-  struct Frame { int16_t idx; uint8_t phase; size_t patchOff; bool needBool; };
-  Frame fstack[512];
+  Frame* fstack = sc->fstack;
   uint32_t fsp = 0;
-  fstack[fsp++] = {st[0], 0, 0, false};
+  fstack[fsp++] = {st[0], 0, 0, 0};
 
   while (fsp > 0) {
     Frame& f = fstack[fsp - 1];
@@ -157,19 +151,19 @@ void compileShortCircuitProg(
       if (nodes[second].cost < nodes[first].cost) { int16_t t = first; first = second; second = t; }
       if (f.phase == 0) {
         f.phase = 1;
-        f.needBool = !isAlreadyBool(nodes[second].op);
+        f.needBool = !isAlreadyBool(nodes[second].op) ? 1u : 0u;
         if (fsp >= 512u) { out.resize(outStart); out.insert(out.end(), raw, raw + rawLen); return; }
-        fstack[fsp++] = {first, 0, 0, false};
+        fstack[fsp++] = {first, 0, 0, 0};
       } else if (f.phase == 1) {
         f.phase = 2;
         out.push_back(isAnd ? uint8_t(19) : uint8_t(20));
-        f.patchOff = out.size();
+        f.patchOff = uint32_t(out.size());
         out.push_back(0);
         if (fsp >= 512u) { out.resize(outStart); out.insert(out.end(), raw, raw + rawLen); return; }
-        fstack[fsp++] = {second, 0, 0, false};
+        fstack[fsp++] = {second, 0, 0, 0};
       } else {
         if (f.needBool) out.push_back(uint8_t(21)); // ToBool only when rhs isn't already 0/1
-        size_t skip = out.size() - (f.patchOff + 1u);
+        size_t skip = out.size() - (size_t(f.patchOff) + 1u);
         if (skip <= 255u) {
           out[f.patchOff] = uint8_t(skip);
         } else if (skip <= 65535u) {
@@ -186,11 +180,11 @@ void compileShortCircuitProg(
       if (f.phase == 0) {
         f.phase = 1;
         if (fsp >= 512u) { out.resize(outStart); out.insert(out.end(), raw, raw + rawLen); return; }
-        fstack[fsp++] = {nd.left, 0, 0, false};
+        fstack[fsp++] = {nd.left, 0, 0, 0};
       } else if (f.phase == 1) {
         f.phase = 2;
         if (fsp >= 512u) { out.resize(outStart); out.insert(out.end(), raw, raw + rawLen); return; }
-        fstack[fsp++] = {nd.right, 0, 0, false};
+        fstack[fsp++] = {nd.right, 0, 0, 0};
       } else {
         out.push_back(nd.op);
         --fsp;
@@ -199,7 +193,7 @@ void compileShortCircuitProg(
       if (f.phase == 0) {
         f.phase = 1;
         if (fsp >= 512u) { out.resize(outStart); out.insert(out.end(), raw, raw + rawLen); return; }
-        fstack[fsp++] = {nd.left, 0, 0, false};
+        fstack[fsp++] = {nd.left, 0, 0, 0};
       } else {
         out.push_back(nd.op);
         --fsp;
@@ -219,6 +213,10 @@ void compileShortCircuitProg(
 
 Book::~Book() {
   clearBlockCache();
+  if (workScratch) {
+    detail::hwDelete(&heap, workScratch);
+    workScratch = nullptr;
+  }
 }
 
 void Book::clearDecodedNode() {
@@ -296,11 +294,11 @@ HwStatus Book::loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst) {
   if (config.verifySegmentChecksums) {
     detail::Sha256 sha;
     sha.init();
-    uint8_t chunk[4096];
+    uint8_t* chunk = workScratch->ioChunk;
     uint64_t rem = dir->packedLen;
     uint64_t off = dir->fileOffset;
     while (rem > 0) {
-      size_t n = rem > sizeof(chunk) ? sizeof(chunk) : size_t(rem);
+      size_t n = rem > sizeof(workScratch->ioChunk) ? sizeof(workScratch->ioChunk) : size_t(rem);
       if (!readExact(platform, off, chunk, n)) return HwStatus::ErrIo;
       sha.update(chunk, n);
       off += n;
@@ -334,7 +332,7 @@ HwStatus Book::loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst) {
   detail::HwVec<uint8_t> bdirBuf(size_t(blockCount) * 16u);
   if (!readExact(platform, dir->fileOffset + blockDirOffset, bdirBuf.data(), bdirBuf.size())) return HwStatus::ErrIo;
 
-  dst = detail::SegmentIndex{};
+  dst.reset();
   dst.segId = segId;
   dst.baseChoiceCount = baseChoiceCount;
   dst.maxBlockRawBytes = maxBlockRawBytes;
@@ -360,7 +358,7 @@ HwStatus Book::loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst) {
 
   detail::HwVec<uint8_t> idxRaw(indexRawLen);
   size_t written = 0;
-  if (!detail::inflateRaw(idxPacked.data(), indexPackedLen, idxRaw.data(), indexRawLen, &written) || written != indexRawLen) {
+  if (!detail::inflateRaw(idxPacked.data(), indexPackedLen, idxRaw.data(), indexRawLen, &written, &workScratch->inflate) || written != indexRawLen) {
     return HwStatus::ErrDecompress;
   }
   idxPacked.clear();
@@ -518,13 +516,13 @@ HwStatus Book::ensureSegmentActive(uint16_t segId) {
   // Drop old segment's cached blocks before activating new segment so old & new never stack in RAM!
   clearBlockCache();
   if (hasPreloadedSeg && preloadedSeg.segId == segId) {
-    activeSeg = detail::SegmentIndex{};
+    activeSeg.reset();
     activeSeg = std::move(preloadedSeg);
-    preloadedSeg = detail::SegmentIndex{};
+    preloadedSeg.reset();
     hasPreloadedSeg = false;
     hasActiveSeg = true;
   } else {
-    activeSeg = detail::SegmentIndex{};
+    activeSeg.reset();
     HwStatus st = loadSegmentIndexInto(segId, activeSeg);
     if (st != HwStatus::Ok) return st;
     hasActiveSeg = true;
@@ -544,7 +542,7 @@ HwStatus Book::preloadSegment(uint16_t segId) {
   if (hasActiveSeg && activeSeg.segId == segId) return HwStatus::Ok;
   if (hasPreloadedSeg && preloadedSeg.segId == segId) return HwStatus::Ok;
   detail::HeapScope scope(&heap);
-  preloadedSeg = detail::SegmentIndex{};
+  preloadedSeg.reset();
   hasPreloadedSeg = false;
   // Evict older cached blocks to make headroom for the preloaded segment index (without clearing decodedNode!)
   evictIfNeeded(config.blockCacheBytes);
@@ -566,8 +564,8 @@ HwStatus Book::preloadSegment(uint16_t segId) {
 void Book::evictIfNeeded(uint32_t incomingBytes) {
   detail::HeapScope scope(&heap);
   // Keep total Core heap strictly <= blockCacheBytes + 1 MB (2.00 MB at 1 MB cache),
-  // reserving 128 KB headroom for transient Reading / turnBackCache / restore allocations.
-  const int64_t totalHeapCap = int64_t(config.blockCacheBytes) + (1024LL * 1024LL) - 131072LL;
+  // reserving 180 KB headroom for transient Reading / turnBackCache / restore / WorkScratch allocations.
+  const int64_t totalHeapCap = int64_t(config.blockCacheBytes) + (1024LL * 1024LL) - 184320LL;
   while ((cacheBytesUsed + incomingBytes + decodedNodeBytes > config.blockCacheBytes ||
           heap.liveBytes + int64_t(incomingBytes) > totalHeapCap) &&
          !blockCache.empty()) {
@@ -654,7 +652,7 @@ HwStatus Book::loadBlock(uint16_t segId, uint16_t blockId, const detail::CachedB
   } else {
     if (inflateScratch.size() < bdir.rawLen) inflateScratch.resize(bdir.rawLen);
     size_t written = 0;
-    if (!detail::inflateRaw(blockReadScratch.data(), bdir.packedLen, inflateScratch.data(), bdir.rawLen, &written) ||
+    if (!detail::inflateRaw(blockReadScratch.data(), bdir.packedLen, inflateScratch.data(), bdir.rawLen, &written, &workScratch->inflate) ||
         written != bdir.rawLen) {
       return HwStatus::ErrDecompress;
     }
@@ -719,7 +717,7 @@ HwStatus Book::loadBlock(uint16_t segId, uint16_t blockId, const detail::CachedB
           }
         }
         size_t endPos = r.pos;
-        compileShortCircuitProg(rawPtr + startPos, endPos - startPos, instCnt, persistentCount, cb->rawProgBytes);
+        compileShortCircuitProg(rawPtr + startPos, endPos - startPos, instCnt, persistentCount, &workScratch->sc, cb->rawProgBytes);
         cb->progInstCounts.push_back(uint16_t(instCnt));
         cb->progOffsets.push_back(uint32_t(cb->rawProgBytes.size()));
       }
@@ -783,7 +781,7 @@ HwStatus Book::loadBlock(uint16_t segId, uint16_t blockId, const detail::CachedB
           }
         }
         size_t endPos = r.pos;
-        compileShortCircuitProg(rawPtr + startPos, endPos - startPos, instCnt, persistentCount, cb->rawProgBytes);
+        compileShortCircuitProg(rawPtr + startPos, endPos - startPos, instCnt, persistentCount, &workScratch->sc, cb->rawProgBytes);
         cb->progInstCounts.push_back(uint16_t(instCnt));
         cb->progOffsets.push_back(uint32_t(cb->rawProgBytes.size()));
       }
@@ -1083,6 +1081,9 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
     return s;
   };
 
+  book->workScratch = detail::hwNew<Book::WorkScratch>(&book->heap);
+  if (!book->workScratch) return failBook(HwStatus::ErrOutOfMemory);
+
   // Read Manifest + Ed25519 signature (using book->heap!)
   detail::HwVec<uint8_t> manifestBuf(manifestLen);
   uint8_t sig64[64];
@@ -1097,7 +1098,7 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
     std::memcpy(sigMsg.data(), SIG_DOMAIN, 17);
     std::memcpy(sigMsg.data() + 17, header64, 64);
     std::memcpy(sigMsg.data() + 17 + 64, manifestBuf.data(), manifestLen);
-    if (!detail::ed25519Verify(sigMsg.data(), sigMsg.size(), sig64, config.publicKey32)) {
+    if (!detail::ed25519Verify(sigMsg.data(), sigMsg.size(), sig64, config.publicKey32, &book->workScratch->ed25519)) {
       return failBook(HwStatus::ErrBadSignature);
     }
   }
@@ -1173,7 +1174,7 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
 
   detail::HwVec<uint8_t> resRaw(residentRawLen);
   size_t written = 0;
-  if (!detail::inflateRaw(resPacked.data(), resPacked.size(), resRaw.data(), residentRawLen, &written) ||
+  if (!detail::inflateRaw(resPacked.data(), resPacked.size(), resRaw.data(), residentRawLen, &written, &book->workScratch->inflate) ||
       written != residentRawLen) {
     return failBook(HwStatus::ErrDecompress);
   }

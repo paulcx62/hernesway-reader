@@ -9,6 +9,7 @@
 #include <hernesway/core.h>
 
 #include "bin_reader.hpp"
+#include "crypto.hpp"
 #include "hw_alloc.hpp"
 
 #include <cstdint>
@@ -152,6 +153,35 @@ struct SegmentIndex {
 
   HwMap<uint16_t, M5TemplateEntry>   m5Templates;
   HwMap<uint32_t, Span>              journalSpans;
+
+  void reset() {
+    segId = 0;
+    baseChoiceCount = 0;
+    maxBlockRawBytes = 0;
+    indexRawBytes = 0;
+    blocks.clear(); blocks.shrink_to_fit();
+    nodeToBlock.clear(); nodeToBlock.shrink_to_fit();
+    for (int i = 0; i < 7; ++i) { ranges[i].clear(); ranges[i].shrink_to_fit(); }
+    m1Obs.clear(); m1Obs.shrink_to_fit();
+    hasM4 = false;
+    m4StagedReadyId = 0;
+    m4StagedVisCountId = 0;
+    m4StagedPullChoiceId = 0;
+    m4StagedPullKindId = 0;
+    m4FutureHereId = 0;
+    m4HomePullLabelSpanId = 0;
+    m4HomePullLabelSpan = Span{};
+    m4DuskBandTextIds.clear(); m4DuskBandTextIds.shrink_to_fit();
+    m4SharedPrefixEffects.clear(); m4SharedPrefixEffects.shrink_to_fit();
+    m4SegFutureEffects.clear(); m4SegFutureEffects.shrink_to_fit();
+    m4Schedules.clear(); m4Schedules.shrink_to_fit();
+    m4Legs.clear(); m4Legs.shrink_to_fit();
+    m4UnseenClauses.clear(); m4UnseenClauses.shrink_to_fit();
+    m4S2Nudges.clear(); m4S2Nudges.shrink_to_fit();
+    m4S2Toward.clear();
+    m5Templates.clear();
+    journalSpans.clear();
+  }
 };
 
 struct ProgView {
@@ -291,6 +321,34 @@ class Book : public BookHeapHolder {
   static constexpr uint8_t            MAX_PINNED     = 16u;
   uint32_t                            pinnedKeys[MAX_PINNED] = {};
   uint8_t                             pinnedCount    = 0;
+
+  // Single reusable non-overlapping scratch union (~10.5 KB, allocated once via Book::heap)
+  // so ed25519Verify, inflateRaw, loadSegmentIndexInto, and compileShortCircuitProg stay < 1 KB stack.
+  union WorkScratch {
+    detail::Ed25519Scratch ed25519;
+    detail::InflateScratch inflate;
+    uint8_t                ioChunk[4096];
+    struct ShortCircuit {
+      struct ScNode {
+        uint16_t byteOff;
+        uint16_t byteLen;
+        uint8_t  op;
+        int16_t  left;
+        int16_t  right;
+        uint16_t cost;
+      };
+      struct Frame {
+        int16_t  idx;
+        uint8_t  phase;
+        uint8_t  needBool;
+        uint32_t patchOff;
+      };
+      ScNode  nodes[512];
+      int16_t st[256];
+      Frame   fstack[512];
+    } sc;
+  };
+  WorkScratch*                        workScratch = nullptr;
 
   // Diagnostics
   HwDiagnostics diag{};
