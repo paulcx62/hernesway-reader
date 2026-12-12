@@ -395,8 +395,11 @@ bool HerneswayReaderActivity::loadBook() {
     closeCore();
     return false;
   }
-  HwPageView p{};
-  atEnd = page(p) && p.complete;
+  // Core's `complete` marks the final page itself, so the reader still has that
+  // page to read: End of Book comes from pageTurn, on the next press after its
+  // last screen. (Owner's first full device read: setting it here, and after
+  // the final turn, skipped the Epilogue's last page.)
+  atEnd = false;
   return true;
 }
 
@@ -609,7 +612,6 @@ void HerneswayReaderActivity::takeChoice(const uint32_t choiceId) {
   if (real) fullRefreshNext = true;
   screenIndex = 0;
   laidOutPending = true;
-  if (page(p) && p.complete) atEnd = true;
   saveProgress();
 }
 
