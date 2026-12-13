@@ -5,7 +5,7 @@
 Hernesway Reader is a community fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
 that adds a reader for *Hernesway* interactive books (`.hwb`) on the **Xteink X4 Pro**. Everything else is
 CrossPoint, and the rest of this README is CrossPoint's own. Please take Hernesway issues here, not to the
-CrossPoint project.
+CrossPoint project. Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · [hernesway.uk](https://hernesway.uk)
 
 ### What it adds
 
