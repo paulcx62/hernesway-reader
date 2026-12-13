@@ -4,8 +4,10 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <TrustedTime.h>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
+#include <hernesway/dev_pubkey.h>
 
 #include <algorithm>
 #include <cctype>
@@ -13,7 +15,6 @@
 #include <cstring>
 
 #include "CrossPointSettings.h"
-#include <hernesway/dev_pubkey.h>
 #include "ReaderUtils.h"
 #include "activities/RenderLock.h"
 #include "components/UITheme.h"
@@ -28,6 +29,9 @@ constexpr const char* READINGS_DIR = "/hernesway/readings";
 constexpr uint8_t STYLE_MASK = 0x07;
 // Core's block cache (S4 v2 ruling, 11 Dec 2026). Raise to 2 MB if hub turns feel slow.
 constexpr uint32_t BLOCK_CACHE_BYTES = 1024u * 1024u;
+// A turn still running after this long shows the "turning" cue. Segment hand-offs take
+// 1.4-2.4 s; ordinary turns on the owner's full read had a p95 of 291 ms.
+constexpr uint32_t TURN_CUE_AFTER_MS = 700;
 // While a book is open, heap allocations above this size go to PSRAM, keeping
 // internal RAM for the display, SD and USB drivers.
 constexpr size_t EXTMEM_THRESHOLD_OPEN = 64;
@@ -247,9 +251,19 @@ void HerneswayReaderActivity::stopCoreTask() {
 }
 
 // ---------------------------------------------------------------------------
-// Book and reading lifecycle
+// Book, readings and saves
 
-std::string HerneswayReaderActivity::savePath() const { return std::string(READINGS_DIR) + "/" + bookId + ".hws2"; }
+namespace {
+std::string headerTitle(const HwPageHeader& h) {
+  return hwreadings::endOfDayTitle(view(h.headerLabel), h.day, view(h.endPlace), view(h.place));
+}
+}  // namespace
+
+std::string HerneswayReaderActivity::readingsDir() const { return std::string(READINGS_DIR) + "/" + bookId; }
+
+std::string HerneswayReaderActivity::savePath(const uint16_t number) const {
+  return readingsDir() + "/r" + std::to_string(number) + ".hws2";
+}
 
 bool HerneswayReaderActivity::openCore() {
   if (!Storage.openFileForRead(TAG, bookPath, bookFile)) {
@@ -293,10 +307,7 @@ bool HerneswayReaderActivity::openCore() {
 }
 
 void HerneswayReaderActivity::closeCore() {
-  if (reading) {
-    onCore([&] { closeReading(reading); });
-    reading = nullptr;
-  }
+  closeCurrentReading();
   if (book) {
     onCore([&] { closeBook(book); });
     book = nullptr;
@@ -309,54 +320,143 @@ void HerneswayReaderActivity::closeCore() {
   }
 }
 
-void HerneswayReaderActivity::restoreOrStart() {
-  const std::string path = savePath();
-  if (Storage.exists(path.c_str())) {
-    HalFile f;
-    if (Storage.openFileForRead(TAG, path, f)) {
-      const size_t len = f.fileSize();
-      auto* buf = static_cast<uint8_t*>(heap_caps_malloc(len ? len : 1, MALLOC_CAP_SPIRAM));
-      size_t got = 0;
-      if (buf) {
-        while (got < len) {
-          const int n = f.read(buf + got, len - got);
-          if (n <= 0) break;
-          got += static_cast<size_t>(n);
-        }
+void HerneswayReaderActivity::loadReadingsIndex() {
+  readings = hwreadings::Index{};
+  const std::string dir = readingsDir();
+  const std::string indexPath = dir + "/index.txt";
+  std::string text;
+  if (Storage.exists(indexPath.c_str()) && Storage.readFileToString(TAG, indexPath, 16 * 1024, text) &&
+      hwreadings::parse(text, readings)) {
+    LOG_INF(TAG, "%u reading(s), current %u", unsigned(readings.entries.size()), unsigned(readings.current));
+    return;
+  }
+  // Before v3.6 a book had one save, /hernesway/readings/<bookId>.hws2: it becomes Reading 1, unchanged.
+  const std::string legacy = std::string(READINGS_DIR) + "/" + bookId + ".hws2";
+  if (Storage.exists(legacy.c_str())) {
+    Storage.mkdir(dir.c_str());
+    if (Storage.rename(legacy.c_str(), savePath(1).c_str())) {
+      hwreadings::Entry e;
+      e.number = 1;
+      readings.entries.push_back(e);
+      readings.current = 1;
+      saveReadingsIndex();
+      LOG_INF(TAG, "Moved %s to Reading 1", legacy.c_str());
+    } else {
+      LOG_ERR(TAG, "Could not move %s", legacy.c_str());
+    }
+  }
+}
+
+void HerneswayReaderActivity::saveReadingsIndex() {
+  const std::string dir = readingsDir();
+  Storage.mkdir(dir.c_str());
+  const std::string path = dir + "/index.txt";
+  const std::string tmp = path + ".tmp";
+  const std::string text = hwreadings::serialize(readings);
+  HalFile f;
+  bool ok = Storage.openFileForWrite(TAG, tmp, f) &&
+            f.write(reinterpret_cast<const uint8_t*>(text.data()), text.size()) == text.size();
+  if (f.isOpen()) f.close();
+  ok = ok && Storage.replaceFile(tmp.c_str(), path.c_str());
+  if (!ok) LOG_ERR(TAG, "Could not save the readings index");
+}
+
+void HerneswayReaderActivity::closeCurrentReading() {
+  if (reading) {
+    onCore([&] { closeReading(reading); });
+    reading = nullptr;
+  }
+  readingNumber = 0;
+}
+
+bool HerneswayReaderActivity::openReading(const uint16_t number) {
+  closeCurrentReading();
+  const std::string path = savePath(number);
+  HalFile f;
+  if (Storage.exists(path.c_str()) && Storage.openFileForRead(TAG, path, f)) {
+    const size_t len = f.fileSize();
+    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(len ? len : 1, MALLOC_CAP_SPIRAM));
+    size_t got = 0;
+    if (buf) {
+      while (got < len) {
+        const int n = f.read(buf + got, len - got);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
       }
-      f.close();
-      HwStatus st = HwStatus::ErrIo;
-      if (buf && got == len) onCore([&] { st = restoreBinary(book, buf, len, &reading); });
-      heap_caps_free(buf);
-      if (st == HwStatus::Ok) {
-        HwPageView p{};
-        onCore([&] { currentPage(reading, &p); });
-        LOG_INF(TAG, "Restored reading at page %u (day %u)", unsigned(p.pageIndex), p.header.day);
-        return;
-      }
+    }
+    f.close();
+    HwStatus st = HwStatus::ErrIo;
+    if (buf && got == len) onCore([&] { st = restoreBinary(book, buf, len, &reading); });
+    heap_caps_free(buf);
+    if (st != HwStatus::Ok) {
       reading = nullptr;
       // Keep the unreadable save beside the new one rather than losing it.
       const std::string old = path + ".old";
       Storage.remove(old.c_str());
       Storage.rename(path.c_str(), old.c_str());
-      LOG_ERR(TAG, "Save could not be restored (%d); kept as %s, starting a new reading", int(st), old.c_str());
+      LOG_ERR(TAG, "Reading %u could not be restored (%d); kept as %s", unsigned(number), int(st), old.c_str());
     }
   }
-  char readingId[24];
-  std::snprintf(readingId, sizeof(readingId), "x4-%08lx", static_cast<unsigned long>(esp_random()));
-  HwStatus st = HwStatus::ErrInternal;
-  onCore([&] { st = newReading(book, computeIdentitySeedUtf8(readingId, std::strlen(readingId)), &reading); });
-  if (st != HwStatus::Ok) {
-    LOG_ERR(TAG, "newReading failed: %d", int(st));
-    reading = nullptr;
-    return;
+
+  hwreadings::Entry* entry = readings.find(number);
+  if (!entry) {
+    readings.entries.push_back(hwreadings::Entry{});
+    entry = &readings.entries.back();
+    entry->number = number;
   }
-  LOG_INF(TAG, "New reading %s", readingId);
+  if (!reading) {
+    // No usable save: begin this reading afresh under the same number.
+    char readingId[24];
+    std::snprintf(readingId, sizeof(readingId), "x4-%08lx", static_cast<unsigned long>(esp_random()));
+    HwStatus st = HwStatus::ErrInternal;
+    onCore([&] { st = newReading(book, computeIdentitySeedUtf8(readingId, std::strlen(readingId)), &reading); });
+    if (st != HwStatus::Ok) {
+      LOG_ERR(TAG, "newReading failed: %d", int(st));
+      reading = nullptr;
+      return false;
+    }
+    *entry = hwreadings::Entry{};
+    entry->number = number;
+    entry->begun = trustedtime::trustedNow();
+    LOG_INF(TAG, "Reading %u begun (%s)", unsigned(number), readingId);
+  }
+
+  readingNumber = number;
+  readings.current = number;
+  host = HostScreen::None;
+  hostLaidOut = false;
+  highlight = -1;
+  screenIndex = 0;
+  laidOutPending = true;
+  fullRefreshNext = true;
+  HwPageView p{};
+  if (page(p)) {
+    // The screen and any end-of-day pause belong to the saved page only.
+    if (entry->page == p.pageIndex) {
+      screenIndex = entry->screen;
+      if (entry->endOfDay && !entry->endOfDayTitle.empty()) {
+        endOfDayTitle = entry->endOfDayTitle;
+        host = HostScreen::EndOfDay;
+        screenIndex = 0;
+      }
+    }
+    LOG_INF(TAG, "Reading %u at page %u (day %u)", unsigned(number), unsigned(p.pageIndex), p.header.day);
+  }
   saveProgress();
+  return true;
+}
+
+bool HerneswayReaderActivity::startNewReading() {
+  saveProgress();
+  const uint16_t number = readings.nextNumber();
+  readings.entries.push_back(hwreadings::Entry{});
+  readings.entries.back().number = number;
+  Storage.remove(savePath(number).c_str());  // never resume a stray file under a new number
+  return openReading(number);
 }
 
 void HerneswayReaderActivity::saveProgress() {
-  if (!reading) return;
+  if (!reading || readingNumber == 0) return;
   size_t need = 0;
   HwStatus sizeSt = HwStatus::ErrInternal;
   onCore([&] { sizeSt = saveBinary(reading, nullptr, 0, &need); });
@@ -373,8 +473,8 @@ void HerneswayReaderActivity::saveProgress() {
   bool ok = false;
   onCore([&] { ok = saveBinary(reading, buf, need, &written) == HwStatus::Ok; });
   if (ok) {
-    Storage.mkdir(READINGS_DIR);
-    const std::string path = savePath();
+    Storage.mkdir(readingsDir().c_str());
+    const std::string path = savePath(readingNumber);
     const std::string tmp = path + ".tmp";
     HalFile f;
     ok = Storage.openFileForWrite(TAG, tmp, f) && f.write(buf, written) == written;
@@ -383,6 +483,21 @@ void HerneswayReaderActivity::saveProgress() {
   }
   heap_caps_free(buf);
   if (!ok) LOG_ERR(TAG, "Could not save progress");
+
+  if (hwreadings::Entry* e = readings.find(readingNumber)) {
+    HwPageView p{};
+    if (page(p)) {
+      std::string head1, head2;
+      headerLines(p.header, head1, head2);
+      e->summary = head1;
+      e->page = p.pageIndex;
+    }
+    e->screen = static_cast<uint16_t>(std::max(screenIndex, 0));
+    e->endOfDay = host == HostScreen::EndOfDay;
+    e->endOfDayTitle = e->endOfDay ? endOfDayTitle : std::string();
+    readings.current = readingNumber;
+    saveReadingsIndex();
+  }
 }
 
 bool HerneswayReaderActivity::loadBook() {
@@ -390,15 +505,22 @@ bool HerneswayReaderActivity::loadBook() {
     closeCore();
     return false;
   }
-  restoreOrStart();
-  if (!reading) {
+  loadReadingsIndex();
+  bool ok = true;
+  if (readings.entries.empty()) {
+    ok = startNewReading();
+  } else if (readings.entries.size() == 1) {
+    ok = openReading(readings.entries.front().number);
+  } else {
+    showHost(HostScreen::Readings);
+  }
+  if (!ok) {
     closeCore();
     return false;
   }
   // Core's `complete` marks the final page itself, so the reader still has that
   // page to read: End of Book comes from pageTurn, on the next press after its
-  // last screen. (Owner's first full device read: setting it here, and after
-  // the final turn, skipped the Epilogue's last page.)
+  // last screen.
   atEnd = false;
   return true;
 }
@@ -570,8 +692,8 @@ void HerneswayReaderActivity::logTurn(const char* what, const uint32_t fromPage,
                                       const uint32_t pages) {
   HwDiagnostics d{};
   onCore([&] { getDiagnostics(book, &d); });
-  LOG_INF(TAG, "%s from page %u: %u ms, %u page(s), %u blocks/%u B read | core %u KB (peak %u KB), cache %u KB",
-          what, unsigned(fromPage), unsigned(ms), unsigned(pages), unsigned(d.lastTurnBlockReads),
+  LOG_INF(TAG, "%s from page %u: %u ms, %u page(s), %u blocks/%u B read | core %u KB (peak %u KB), cache %u KB", what,
+          unsigned(fromPage), unsigned(ms), unsigned(pages), unsigned(d.lastTurnBlockReads),
           unsigned(d.lastTurnBytesRead), unsigned(coreLiveBytes / 1024), unsigned(corePeakBytes / 1024),
           unsigned(d.cacheBytesUsed / 1024));
   if (coreTask) {
@@ -587,31 +709,238 @@ void HerneswayReaderActivity::logTurn(const char* what, const uint32_t fromPage,
           unsigned(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
 }
 
+// ---------------------------------------------------------------------------
+// Host screens
+
+void HerneswayReaderActivity::showHost(const HostScreen screen) {
+  host = screen;
+  hostLaidOut = false;
+  highlight = -1;
+  screenIndex = 0;
+  fullRefreshNext = true;
+  if (screen == HostScreen::Readings) {
+    // Most recent reading first, already highlighted: one tap or long press opens it.
+    highlight = 0;
+  }
+}
+
+int HerneswayReaderActivity::hostRowCount() const {
+  if (host == HostScreen::None || screens.empty()) return 0;
+  return static_cast<int>(screens.back().choiceRows.size());
+}
+
+void HerneswayReaderActivity::layoutHost() {
+  screens.clear();
+  const int fontId = SETTINGS.getReaderFontId();
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int margin = SETTINGS.screenMargin;
+  const int x0 = left + margin;
+  const int width = renderer.getScreenWidth() - left - right - 2 * margin;
+  const int yMax = renderer.getScreenHeight() - bottom - margin;
+  const int lineHeight = renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression());
+  const int space = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
+
+  std::string heading;
+  std::string body;
+  std::vector<std::pair<std::string, uint32_t>> rows;
+  switch (host) {
+    case HostScreen::EndOfDay:
+      heading = endOfDayTitle;
+      rows.push_back({"Begin the next morning", rowCode(ROW_MORNING)});
+      break;
+    case HostScreen::EndOfBook:
+      heading = "The end of this reading";
+      rows.push_back({"Begin a new reading", rowCode(ROW_NEW_READING)});
+      rows.push_back({"Home", rowCode(ROW_HOME)});
+      break;
+    case HostScreen::Readings: {
+      heading = "Readings";
+      std::vector<const hwreadings::Entry*> order;
+      for (const auto& e : readings.entries) order.push_back(&e);
+      // Most recent first: the current reading, then the rest newest-numbered first.
+      std::stable_sort(order.begin(), order.end(), [&](const hwreadings::Entry* a, const hwreadings::Entry* b) {
+        if ((a->number == readings.current) != (b->number == readings.current)) return a->number == readings.current;
+        return a->number > b->number;
+      });
+      for (const auto* e : order) rows.push_back({hwreadings::rowLabel(*e), rowCode(ROW_OPEN, e->number)});
+      rows.push_back({"Begin a new reading", rowCode(ROW_NEW_READING)});
+      break;
+    }
+    case HostScreen::ConfirmNew: {
+      heading = "Begin a new reading from the beginning?";
+      const hwreadings::Entry* cur = readings.find(readings.current);
+      if (cur && !cur->summary.empty()) {
+        body = "Your current reading (" + cur->summary + ") stays in Readings.";
+      } else {
+        body = "Your current reading stays in Readings.";
+      }
+      rows.push_back({"Begin the new reading", rowCode(ROW_CONFIRM_NEW)});
+      rows.push_back({"Go back", rowCode(ROW_CANCEL_NEW)});
+      break;
+    }
+    case HostScreen::None:
+      return;
+  }
+
+  if (renderer.isSdCardFont(fontId)) {
+    std::string all = heading + " " + body;
+    for (const auto& r : rows) all += " " + r.first;
+    renderer.ensureSdCardFontReady(fontId, all.c_str(), STYLE_MASK);
+  }
+
+  // Lays tokens out from x0 + indent, wrapping to the page width.
+  auto run = [&](const std::vector<Token>& tokens, std::vector<Word>& sink, int indent, int& y) {
+    size_t i = 0;
+    while (i < tokens.size()) {
+      int x = x0 + indent;
+      size_t j = i;
+      while (j < tokens.size()) {
+        const int w = renderer.getTextAdvanceX(fontId, tokens[j].text.c_str(), tokens[j].style);
+        if (j > i && x + w > x0 + width) break;
+        sink.push_back({static_cast<int16_t>(x), static_cast<int16_t>(y), tokens[j].style, tokens[j].text});
+        x += w + space;
+        j++;
+      }
+      y += lineHeight;
+      i = j;
+    }
+  };
+
+  Screen screen;
+  int y = top + margin;
+  run(tokenize(heading, EpdFontFamily::BOLD), screen.words, 0, y);
+  screen.ruleY = static_cast<int16_t>(y + lineHeight / 4);
+  y += lineHeight;
+  if (!body.empty()) {
+    run(tokenize(body, EpdFontFamily::REGULAR), screen.words, 0, y);
+    y += lineHeight / 2;
+  }
+  y += lineHeight / 2;  // the ornament is drawn in this gap
+  for (const auto& r : rows) {
+    ChoiceRow row;
+    row.choiceId = r.second;
+    row.top = static_cast<int16_t>(y);
+    int rowY = y;
+    run(tokenize(r.first, EpdFontFamily::ITALIC), row.words, lineHeight, rowY);
+    row.height = static_cast<int16_t>(rowY - y + lineHeight / 3);
+    // A long Readings list keeps the rows that fit; the rest stay on the card.
+    if (rowY > yMax && !screen.choiceRows.empty()) break;
+    y += row.height;
+    screen.choiceRows.push_back(std::move(row));
+  }
+  screens.push_back(std::move(screen));
+  hostLaidOut = true;
+}
+
+void HerneswayReaderActivity::leaveEndOfDay() {
+  host = HostScreen::None;
+  hostLaidOut = false;
+  screenIndex = 0;
+  laidOutPending = true;
+  fullRefreshNext = true;
+}
+
+void HerneswayReaderActivity::hostAction(const uint32_t code) {
+  const auto action = static_cast<RowAction>(code >> 16);
+  const auto arg = static_cast<uint16_t>(code & 0xFFFF);
+  switch (action) {
+    case ROW_MORNING:
+      leaveEndOfDay();
+      break;
+    case ROW_NEW_READING: {
+      const hwreadings::Entry* cur = readings.find(readings.current);
+      if (host == HostScreen::Readings && cur && !cur->finished) {
+        showHost(HostScreen::ConfirmNew);
+      } else if (!startNewReading()) {
+        showHost(HostScreen::Readings);
+      }
+      break;
+    }
+    case ROW_CONFIRM_NEW:
+      if (!startNewReading()) showHost(HostScreen::Readings);
+      break;
+    case ROW_CANCEL_NEW:
+      showHost(HostScreen::Readings);
+      break;
+    case ROW_OPEN:
+      if (!openReading(arg)) showHost(HostScreen::Readings);
+      break;
+    case ROW_HOME:
+      onGoHome();
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Turns
+
+void HerneswayReaderActivity::drawTurningCue() const {
+  // Drawn over the screen already shown; the next page replaces it.
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const char* text = "turning\xE2\x80\xA6";
+  const int w = renderer.getTextWidth(SMALL_FONT_ID, text);
+  const int h = renderer.getLineHeight(SMALL_FONT_ID);
+  const int x = renderer.getScreenWidth() - right - SETTINGS.screenMargin - w;
+  const int y = renderer.getScreenHeight() - bottom - h - 2;
+  renderer.fillRect(x - 6, y - 2, w + 12, h + 4, false);
+  renderer.drawText(SMALL_FONT_ID, x, y, text);
+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  turnCueShown = true;
+}
+
+void HerneswayReaderActivity::arriveForward(const uint16_t fromDay, const std::string& fromTitle) {
+  HwPageView p{};
+  if (!page(p)) return;
+  if (hwreadings::endOfDayBetween(fromDay, p.header.day)) {
+    endOfDayTitle = fromTitle;
+    showHost(HostScreen::EndOfDay);
+    LOG_INF(TAG, "%s (before page %u)", fromTitle.c_str(), unsigned(p.pageIndex));
+  }
+}
+
 void HerneswayReaderActivity::takeChoice(const uint32_t choiceId) {
   HwPageView p{};
   if (!page(p)) return;
   const uint32_t fromPage = p.pageIndex;
+  const uint16_t fromDay = p.header.day;
+  const std::string fromTitle = headerTitle(p.header);
   const bool real = availableChoices(p) >= 2;
   HwTurnResult tr{};
   const uint32_t t0 = millis();
   HwStatus st = HwStatus::ErrInternal;
-  onCore([&] { st = choose(reading, choiceId, &tr); });
+  turnCueShown = false;
+  onCoreWithCue([&] { st = choose(reading, choiceId, &tr); }, TURN_CUE_AFTER_MS);
   const uint32_t ms = millis() - t0;
   highlight = -1;
+  inputGuard = true;
   if (st != HwStatus::Ok) {
     LOG_ERR(TAG, "choose(%u) on page %u failed: %d", unsigned(choiceId), unsigned(fromPage), int(st));
     char msg[96];
-    std::snprintf(msg, sizeof(msg), "That choice could not be followed (Core %d, page %u). Your place is saved.", int(st),
-                  unsigned(fromPage));
+    std::snprintf(msg, sizeof(msg), "That choice could not be followed (Core %d, page %u). Your place is saved.",
+                  int(st), unsigned(fromPage));
     turnNotice = msg;
     return;
   }
   turnNotice.clear();
   logTurn("Turn", fromPage, ms, tr.pagesPublished);
   if (tr.crossedHandOff) LOG_INF(TAG, "Hand-off to segment S%u", tr.newSegmentId);
+  if (turnCueShown) LOG_INF(TAG, "Turning cue shown (%u ms turn)", unsigned(ms));
+  // A turn that publishes several pages leaves Core on the last; show them in
+  // order from the first (Addendum A4). Next steps through with turnForward.
+  for (uint32_t i = 1; i < tr.pagesPublished; i++) {
+    HwStatus bs = HwStatus::ErrInternal;
+    onCore([&] { bs = turnBack(reading); });
+    if (bs != HwStatus::Ok) {
+      LOG_ERR(TAG, "Could not step back to the first page of the turn: %d", int(bs));
+      break;
+    }
+  }
   if (real) fullRefreshNext = true;
   screenIndex = 0;
   laidOutPending = true;
+  arriveForward(fromDay, fromTitle);
   saveProgress();
 }
 
@@ -620,10 +949,47 @@ void HerneswayReaderActivity::takeChoice(const uint32_t choiceId) {
 
 bool HerneswayReaderActivity::pageTurn(const bool isForward) {
   RenderLock lock(*this);
+  switch (host) {
+    case HostScreen::None:
+      break;
+    case HostScreen::EndOfDay:
+      if (isForward) {
+        leaveEndOfDay();
+        return true;
+      }
+      {
+        HwPageView p{};
+        HwStatus bs = HwStatus::ErrTurnBackLimit;
+        if (page(p) && p.canTurnBack) onCore([&] { bs = turnBack(reading); });
+        if (bs != HwStatus::Ok) return false;  // the morning page is as far back as the reader may turn
+      }
+      host = HostScreen::None;
+      hostLaidOut = false;
+      laidOutPending = true;
+      screenToLastOnLayout = true;
+      inputGuard = true;
+      return true;
+    case HostScreen::EndOfBook:
+      if (isForward) return false;
+      host = HostScreen::None;
+      hostLaidOut = false;
+      laidOutPending = true;
+      screenToLastOnLayout = true;
+      return true;
+    case HostScreen::ConfirmNew:
+      if (isForward) return false;
+      showHost(HostScreen::Readings);
+      return true;
+    case HostScreen::Readings:
+      return false;
+  }
+
   HwPageView p{};
   if (!page(p)) return false;
   highlight = -1;
   if (isForward) {
+    const uint16_t fromDay = p.header.day;
+    const std::string fromTitle = headerTitle(p.header);
     if (!onLastScreen()) {
       screenIndex++;
     } else if (!p.atEdge) {
@@ -632,8 +998,14 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
       if (fs != HwStatus::Ok) return false;
       screenIndex = 0;
       laidOutPending = true;
+      inputGuard = true;
+      arriveForward(fromDay, fromTitle);
     } else if (p.complete) {
-      atEnd = true;
+      showHost(HostScreen::EndOfBook);
+      if (hwreadings::Entry* e = readings.find(readingNumber)) {
+        e->finished = true;
+        saveProgress();
+      }
     } else if (availableChoices(p) == 1) {
       for (uint32_t i = 0; i < p.choiceCount; i++) {
         if (p.choices[i].available) {
@@ -647,11 +1019,25 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
   } else {
     if (screenIndex > 0) {
       screenIndex--;
-    } else if (p.canTurnBack && [&] {
-                 HwStatus bs = HwStatus::ErrInternal;
-                 onCore([&] { bs = turnBack(reading); });
-                 return bs == HwStatus::Ok;
-               }()) {
+    } else if (p.canTurnBack) {
+      const uint16_t toDay = p.header.day;
+      HwStatus bs = HwStatus::ErrInternal;
+      onCore([&] { bs = turnBack(reading); });
+      if (bs != HwStatus::Ok) return false;
+      inputGuard = true;
+      // Turning back across a night shows its end-of-day screen first.
+      HwPageView prev{};
+      if (page(prev) && hwreadings::endOfDayBetween(prev.header.day, toDay)) {
+        const std::string fromTitle = headerTitle(prev.header);
+        HwStatus fs = HwStatus::ErrInternal;
+        onCore([&] { fs = turnForward(reading); });
+        if (fs == HwStatus::Ok) {
+          endOfDayTitle = fromTitle;
+          showHost(HostScreen::EndOfDay);
+          laidOutPending = true;
+          return true;
+        }
+      }
       laidOutPending = true;
       screenToLastOnLayout = true;
     } else {
@@ -666,22 +1052,62 @@ void HerneswayReaderActivity::onReturnFromEndOfBook() {
   atEnd = false;
 }
 
+bool HerneswayReaderActivity::inputActive() const {
+  using Btn = MappedInputManager::Button;
+  const auto front = ReaderUtils::getFrontPageTurnButtons(mappedInput);
+  const Btn buttons[] = {Btn::PageForward, Btn::PageBack, Btn::Confirm, front.next, front.previous};
+  for (const Btn b : buttons) {
+    if (mappedInput.isPressed(b) || mappedInput.wasPressed(b) || mappedInput.wasReleased(b)) return true;
+  }
+  int x = 0;
+  int y = 0;
+  return mappedInput.isScreenTouchHeld(x, y) || mappedInput.wasScreenTapped(x, y) ||
+         mappedInput.wasScreenTouchReleased();
+}
+
 bool HerneswayReaderActivity::handleFormatInput() {
-  if (atEnd || !reading) return false;
+  if (inputGuard) {
+    if (inputActive()) {
+      guardDiscards++;
+      return true;
+    }
+    if (guardDiscards > 1) LOG_INF(TAG, "Discarded input for %u frame(s) after a turn", unsigned(guardDiscards));
+    inputGuard = false;
+    guardDiscards = 0;
+  }
+  if (atEnd || (!reading && host == HostScreen::None)) return false;
   int tx = 0;
   int ty = 0;
   const bool tapped = mappedInput.wasScreenTapped(tx, ty);
   const int row = tapped ? choiceRowAt(tx, ty) : -1;
 
-  HwPageView p{};
-  if (!page(p)) return false;
+  bool choiceScreen = false;
+  if (host != HostScreen::None) {
+    if (!hostLaidOut) return false;
+    choiceScreen = true;
+  } else {
+    // Until the page is laid out, `screens` still holds the previous layout.
+    if (laidOutPending || hostLaidOut) return false;
+    HwPageView p{};
+    if (!page(p)) return false;
+    choiceScreen = p.atEdge;
+  }
+  const auto activate = [&](const uint32_t id) {
+    if (host != HostScreen::None) {
+      hostAction(id);
+    } else {
+      takeChoice(id);
+    }
+  };
 
-  // Tap on a choice row: a Read on follows at once; a real choice highlights, then confirms.
-  if (row >= 0 && p.atEdge) {
+  // Tap on a row: a single row (Read on, Begin the next morning) follows at
+  // once; with two or more, the first tap highlights and the second confirms.
+  if (row >= 0 && choiceScreen) {
     RenderLock lock(*this);
     const uint32_t id = screens.back().choiceRows[row].choiceId;
-    if (!realChoiceHere() || highlight == row) {
-      takeChoice(id);
+    const bool several = host != HostScreen::None ? hostRowCount() >= 2 : realChoiceHere();
+    if (!several || highlight == row) {
+      activate(id);
     } else {
       highlight = row;
       highlightOnlyRefresh = true;
@@ -690,7 +1116,8 @@ bool HerneswayReaderActivity::handleFormatInput() {
     return true;
   }
 
-  if (!realChoiceHere() || !onLastScreen() || screens.empty()) return false;
+  const bool several = host != HostScreen::None ? hostRowCount() >= 2 : realChoiceHere();
+  if (!several || !onLastScreen() || screens.empty()) return false;
 
   // Buttons on a real choice. A short press of Next or Prev moves the highlight
   // round the choices (wrapping both ways); a long press of either, or Confirm,
@@ -711,7 +1138,7 @@ bool HerneswayReaderActivity::handleFormatInput() {
   if (mappedInput.wasReleased(Btn::Confirm)) {
     RenderLock lock(*this);
     if (highlight >= 0 && highlight < count) {
-      takeChoice(rows[highlight].choiceId);
+      activate(rows[highlight].choiceId);
     } else {
       highlight = 0;
       highlightOnlyRefresh = true;
@@ -721,7 +1148,7 @@ bool HerneswayReaderActivity::handleFormatInput() {
   }
   if (highlight >= 0 && highlight < count && (any(nextButtons, held) || any(prevButtons, held))) {
     RenderLock lock(*this);
-    takeChoice(rows[highlight].choiceId);
+    activate(rows[highlight].choiceId);
     requestUpdate();
     return true;
   }
@@ -749,14 +1176,23 @@ bool HerneswayReaderActivity::handleFormatInput() {
 // Drawing
 
 void HerneswayReaderActivity::renderBook() {
+  const bool hostShown = host != HostScreen::None;
   HwPageView p{};
-  if (!page(p)) return;
-  if (laidOutPending || laidOutPageIndex != p.pageIndex || laidOutAtEdge != p.atEdge || screens.empty()) {
-    layoutPage(p);
-    laidOutPending = false;
-    if (screenToLastOnLayout) {
-      screenIndex = static_cast<int>(screens.size()) - 1;
-      screenToLastOnLayout = false;
+  if (hostShown) {
+    if (!hostLaidOut || screens.empty()) layoutHost();
+    if (screens.empty()) return;
+    screenIndex = 0;
+  } else {
+    if (!page(p)) return;
+    if (laidOutPending || laidOutPageIndex != p.pageIndex || laidOutAtEdge != p.atEdge || screens.empty() ||
+        hostLaidOut) {
+      layoutPage(p);
+      hostLaidOut = false;
+      laidOutPending = false;
+      if (screenToLastOnLayout) {
+        screenIndex = static_cast<int>(screens.size()) - 1;
+        screenToLastOnLayout = false;
+      }
     }
   }
   screenIndex = std::clamp(screenIndex, 0, static_cast<int>(screens.size()) - 1);
@@ -777,12 +1213,12 @@ void HerneswayReaderActivity::renderBook() {
   // only records the glyphs used so an SD-card font loads them in one batch,
   // then for real. Without this, each glyph is read from SD one at a time.
   auto drawContents = [&]() {
-    if (screenIndex > 0) renderer.drawText(SMALL_FONT_ID, x0, y0, runningHead.c_str());
+    if (!hostShown && screenIndex > 0) renderer.drawText(SMALL_FONT_ID, x0, y0, runningHead.c_str());
     renderer.drawLine(x0, screen.ruleY, x1, screen.ruleY);
 
     // Turn-back limit mark: a short bar at the left of the first screen of the
     // furthest-back page the reader may turn to.
-    if (screenIndex == 0 && !p.canTurnBack && p.pageIndex > 0) {
+    if (!hostShown && screenIndex == 0 && !p.canTurnBack && p.pageIndex > 0) {
       renderer.fillRect(left + 1, y0, 3, lineHeight * 2);
     }
 
@@ -804,7 +1240,7 @@ void HerneswayReaderActivity::renderBook() {
       }
     }
 
-    if (!turnNotice.empty()) {
+    if (!hostShown && !turnNotice.empty()) {
       const int smallLine = renderer.getLineHeight(SMALL_FONT_ID);
       const int yFoot = renderer.getScreenHeight() - bottom - smallLine;
       const auto lines = renderer.wrappedText(SMALL_FONT_ID, turnNotice.c_str(), x1 - x0, 2);

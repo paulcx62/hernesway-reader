@@ -1,16 +1,17 @@
 #pragma once
 
 #include <EpdFontFamily.h>
+#include <HalStorage.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-#include <HalStorage.h>
 #include <hernesway/core.h>
 
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "HerneswayReadings.h"
 #include "ReaderActivity.h"
 
 // Hernesway reader (S4): reads an HWB2 interactive book through Hernesway
@@ -19,6 +20,8 @@
 // screens; its choices sit on the last screen. One choice is a "Read on" (one
 // press); two or more need a highlight and a confirm. The reader can turn back
 // as far as the first page after their last real choice, re-reading only.
+// Host screens (end of day, end of book, Readings) are drawn by the activity
+// and never reach Core; each book keeps any number of readings.
 class HerneswayReaderActivity final : public ReaderActivity {
   struct Word {
     int16_t x;
@@ -69,6 +72,12 @@ class HerneswayReaderActivity final : public ReaderActivity {
   // Runs f on the Core task and waits for it (runs inline if the task is not up).
   template <typename F>
   void onCore(F&& f) const {
+    onCoreWithCue(f, 0);
+  }
+  // As onCore; if the job takes longer than cueAfterMs (non-zero), draws the
+  // "turning" cue on this task while Core carries on. The caller holds the render lock.
+  template <typename F>
+  void onCoreWithCue(F&& f, uint32_t cueAfterMs) const {
     if (!coreTask) {
       f();
       return;
@@ -78,7 +87,10 @@ class HerneswayReaderActivity final : public ReaderActivity {
     coreJobFn = &HerneswayReaderActivity::coreTrampoline<Fn>;
     coreJobArg = const_cast<void*>(static_cast<const void*>(&f));
     xSemaphoreGive(coreStart);
-    xSemaphoreTake(coreDone, portMAX_DELAY);
+    if (cueAfterMs == 0 || xSemaphoreTake(coreDone, pdMS_TO_TICKS(cueAfterMs)) != pdTRUE) {
+      if (cueAfterMs != 0) drawTurningCue();
+      xSemaphoreTake(coreDone, portMAX_DELAY);
+    }
     xSemaphoreGive(coreMutex);
   }
 
@@ -91,6 +103,24 @@ class HerneswayReaderActivity final : public ReaderActivity {
   int screenIndex = 0;
   int highlight = -1;
   bool atEnd = false;
+
+  // A screen drawn by the host in place of the current page.
+  enum class HostScreen : uint8_t { None, EndOfDay, EndOfBook, Readings, ConfirmNew };
+  enum RowAction : uint32_t { ROW_MORNING = 1, ROW_NEW_READING, ROW_HOME, ROW_OPEN, ROW_CONFIRM_NEW, ROW_CANCEL_NEW };
+  static uint32_t rowCode(RowAction action, uint16_t arg = 0) { return (uint32_t(action) << 16) | arg; }
+  HostScreen host = HostScreen::None;
+  bool hostLaidOut = false;
+  std::string endOfDayTitle;
+
+  // The book's readings; the open one is readingNumber (0 while choosing).
+  hwreadings::Index readings;
+  uint16_t readingNumber = 0;
+
+  // Presses are discarded from the end of a turn until the page buttons and
+  // touch are idle, so a press made during a slow turn can't skip a screen.
+  bool inputGuard = false;
+  uint16_t guardDiscards = 0;
+  mutable bool turnCueShown = false;
 
   // Layout of the page on screen, rebuilt when the page changes.
   uint32_t laidOutPageIndex = UINT32_MAX;
@@ -109,17 +139,30 @@ class HerneswayReaderActivity final : public ReaderActivity {
   static void freeCb(void* ud, void* ptr);
   static void logCb(void* ud, hernesway::HwLogLevel level, const char* msg);
 
-  std::string savePath() const;
+  std::string readingsDir() const;
+  std::string savePath(uint16_t number) const;
   bool openCore();
   void closeCore();
-  void restoreOrStart();
+  void loadReadingsIndex();
+  void saveReadingsIndex();
+  bool openReading(uint16_t number);
+  bool startNewReading();
+  void closeCurrentReading();
   void saveProgress();
+  void drawTurningCue() const;
+  bool inputActive() const;
+  void showHost(HostScreen screen);
+  void leaveEndOfDay();
+  void hostAction(uint32_t code);
+  void layoutHost();
+  int hostRowCount() const;
   bool page(hernesway::HwPageView& out) const;
   int availableChoices(const hernesway::HwPageView& p) const;
   bool onLastScreen() const { return screenIndex >= static_cast<int>(screens.size()) - 1; }
   bool realChoiceHere() const;
   void layoutPage(const hernesway::HwPageView& page);
   void takeChoice(uint32_t choiceId);
+  void arriveForward(uint16_t fromDay, const std::string& fromTitle);
   int choiceRowAt(int x, int y) const;
   void logTurn(const char* what, uint32_t fromPage, uint32_t ms, uint32_t pages);
 
