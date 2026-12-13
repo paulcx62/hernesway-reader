@@ -49,9 +49,11 @@ class HerneswayReaderActivity final : public ReaderActivity {
   std::string bookId;
   std::string title;
 
-  // Core runs on its own task with a large stack in PSRAM: a turn can need
-  // 40 KB or more of stack, far beyond the main loop task's 24 KB, and
-  // internal RAM is too tight to grow that. Every Core call goes through onCore().
+  // Core runs on its own task with its stack in PSRAM, keeping internal RAM for
+  // the drivers. Core's measured peak is about 5 KB per turn (S3.9); 128 KB is
+  // margin. Code on this task (Core and its platform callbacks) must not write
+  // flash (NVS, partitions, OTA), because its stack is in PSRAM. Every Core call
+  // goes through onCore().
   static constexpr uint32_t CORE_STACK_BYTES = 128u * 1024u;
   mutable TaskHandle_t coreTask = nullptr;
   StaticTask_t* coreTcb = nullptr;
@@ -102,7 +104,6 @@ class HerneswayReaderActivity final : public ReaderActivity {
   // Reading position within the current page.
   int screenIndex = 0;
   int highlight = -1;
-  bool atEnd = false;
 
   // A screen drawn by the host in place of the current page.
   enum class HostScreen : uint8_t { None, EndOfDay, EndOfBook, Readings, ConfirmNew };
@@ -143,7 +144,7 @@ class HerneswayReaderActivity final : public ReaderActivity {
   std::string savePath(uint16_t number) const;
   bool openCore();
   void closeCore();
-  void loadReadingsIndex();
+  bool loadReadingsIndex();
   void saveReadingsIndex();
   bool openReading(uint16_t number);
   bool startNewReading();
@@ -181,6 +182,6 @@ class HerneswayReaderActivity final : public ReaderActivity {
   void onExit() override;
   bool pageTurn(bool isForward) override;
   bool skipPages(int amount) override { return pageTurn(amount > 0); }
-  bool isAtEndOfBook() const override { return atEnd; }
-  void onReturnFromEndOfBook() override;
+  // End of Book is a Hernesway host screen, so CrossPoint's end-of-book menu is never used.
+  bool isAtEndOfBook() const override { return false; }
 };

@@ -11,6 +11,8 @@ These notices do not change the original licenses or grant extra permissions.
 ## Source for a release
 
 Corresponding Source means the source and scripts needed to rebuild the firmware.
+For Hernesway Reader builds, the source is https://github.com/paulcx62/hernesway-reader at the commit the
+binary was built from, not the upstream CrossPoint repository.
 GitHub provides a source archive for each release tag.
 That archive contains CrossPoint's code and patches, but it omits submodule contents and downloaded libraries.
 

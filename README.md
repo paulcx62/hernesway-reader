@@ -1,3 +1,51 @@
+# Hernesway Reader
+
+**Unofficial. Not affiliated with Xteink or CrossPoint.**
+
+Hernesway Reader is a community fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
+that adds a reader for *Hernesway* interactive books (`.hwb`) on the **Xteink X4 Pro**. Everything else is
+CrossPoint, and the rest of this README is CrossPoint's own. Please take Hernesway issues here, not to the
+CrossPoint project.
+
+### What it adds
+
+- `.hwb` books open from **Browse Files** like any other book. The story is played by
+  [Hernesway Core](lib/HerneswayCore/), a small C++17 player that reads the book in place from the SD card.
+- **Reading:** Next and Prev turn screens. A single option ("Read on") is one press of Next. With two or more
+  options, Next highlights and moves the highlight, Prev moves it back, and a long press, Confirm or a second
+  tap takes it.
+- **Turning back** re-reads only, as far as the first page after your last real choice.
+- **End of the day:** each night closes with a quiet "End of Day" screen before the next morning.
+- **Readings:** a book can hold several readings. With two or more, opening the book lists them; End of Book
+  offers "Begin a new reading". Saves live in `/hernesway/readings/<book-id>/` on the SD card.
+
+### What it needs
+
+- An Xteink X4 Pro (`x4pro` build). Other devices are untested.
+- A Hernesway book file. **Books are not in this repository and are not covered by its licence.** This
+  development firmware opens only books signed with the Hernesway development key.
+
+### Build and flash
+
+```sh
+git clone --recursive https://github.com/paulcx62/hernesway-reader
+cd hernesway-reader
+pio run -e x4pro              # build
+pio run -e x4pro -t upload    # flash over USB
+```
+
+Back up your device's flash before writing any firmware (see [Install firmware](#install-firmware) below).
+
+### Licences
+
+- The CrossPoint code and the Hernesway additions are MIT ([LICENSE](LICENSE)); Hernesway Core is MIT,
+  copyright Paul A. Chappell ([lib/HerneswayCore/LICENSE](lib/HerneswayCore/LICENSE)).
+- As with CrossPoint, the combined firmware binary is GPLv3 because it includes wolfSSL. The source for any
+  Hernesway binary is this repository at the matching commit. See [licenses/README.md](licenses/README.md).
+- **Hernesway books (`.hwb` files) and their text are copyright Paul A. Chappell, all rights reserved.**
+
+---
+
 # CrossPoint Reader
 
 [![Fund contributors](https://img.shields.io/badge/%F0%9F%91%91_Fund_contributors-royalty.dev-BB953A?style=for-the-badge&labelColor=1a1a1a)](https://app.royalty.dev/crosspoint-reader/crosspoint-reader)

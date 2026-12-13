@@ -36,3 +36,10 @@ lib/EpdFont/scripts/output/
 sdkconfig.sticky
 sdkconfig.x4pro
 flake.*
+
+# Hernesway: books, saves and signing keys never belong in this repository
+*.hwb
+*.hws2
+*.hws2.*
+*.pem
+*.key

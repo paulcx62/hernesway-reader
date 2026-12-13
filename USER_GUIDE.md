@@ -719,6 +719,24 @@ The UI includes Arabic and Hebrew (menus use built-in fonts with presentation-fo
 
 ---
 
+### Hernesway Interactive Books (Hernesway Reader fork only)
+
+Hernesway books (`.hwb`) open from Browse Files on the X4 Pro. Each page may take several screens; its choices
+sit at the end of the last screen.
+
+- **Next / Prev** turn screens. On a single "Read on", Next goes on.
+- **Choices:** Next highlights the first option, then Next or Prev moves the highlight round them; a long
+  press of either, or Confirm, takes the highlighted one. On touch, tap an option to highlight it and tap it
+  again to take it.
+- **Turning back** shows earlier screens and pages for re-reading, as far as the first page after your last
+  real choice; a short bar at the left marks that limit.
+- **End of Day:** each night ends on an "End of Day" screen; Next begins the next morning. Putting the device
+  down there is a natural place to stop.
+- **Readings:** with two or more readings, the book opens on a list of them (most recent first and
+  highlighted). Choose one to carry on, or "Begin a new reading". End of Book offers "Begin a new reading" or
+  Home. Your progress is saved after every turn in `/hernesway/readings/<book-id>/`.
+- Home leaves the book; reopening it returns you to the same screen.
+
 ## 5. Reader Menu
 
 Press **Confirm** while reading to open the Reader Menu. From here you can access reading utilities and navigation options without leaving the book.
