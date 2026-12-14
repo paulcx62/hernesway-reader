@@ -20,8 +20,9 @@
 // screens; its choices sit on the last screen. One choice is a "Read on" (one
 // press); two or more need a highlight and a confirm. The reader can turn back
 // as far as the first page after their last real choice, re-reading only.
-// Host screens (end of day, end of book, Readings) are drawn by the activity
-// and never reach Core; each book keeps any number of readings.
+// Host screens (end of day, end of book, the menu, Journal, Readings, the
+// recap) are drawn by the activity and never reach Core; each book keeps any
+// number of readings.
 class HerneswayReaderActivity final : public ReaderActivity {
   struct Word {
     int16_t x;
@@ -105,13 +106,34 @@ class HerneswayReaderActivity final : public ReaderActivity {
   int screenIndex = 0;
   int highlight = -1;
 
-  // A screen drawn by the host in place of the current page.
-  enum class HostScreen : uint8_t { None, EndOfDay, EndOfBook, Readings, ConfirmNew };
-  enum RowAction : uint32_t { ROW_MORNING = 1, ROW_NEW_READING, ROW_HOME, ROW_OPEN, ROW_CONFIRM_NEW, ROW_CANCEL_NEW };
+  // A screen drawn by the host in place of the current page. EndOfDay and
+  // EndOfBook belong to the reading's place; the others are drawn over it.
+  enum class HostScreen : uint8_t { None, EndOfDay, EndOfBook, Readings, ConfirmNew, Menu, Journal, Recap, Unopenable };
+  enum RowAction : uint32_t {
+    ROW_MORNING = 1,
+    ROW_NEW_READING,
+    ROW_HOME,
+    ROW_OPEN,
+    ROW_CONFIRM_NEW,
+    ROW_CANCEL_NEW,
+    ROW_CONTINUE,
+    ROW_JOURNAL,
+    ROW_READINGS,
+    ROW_SETTINGS,
+  };
   static uint32_t rowCode(RowAction action, uint16_t arg = 0) { return (uint32_t(action) << 16) | arg; }
+  static bool isOverlay(HostScreen s) {
+    return s != HostScreen::None && s != HostScreen::EndOfDay && s != HostScreen::EndOfBook;
+  }
   HostScreen host = HostScreen::None;
   bool hostLaidOut = false;
   std::string endOfDayTitle;
+  // Under an overlay: the reading's own host screen and screen, restored on Continue.
+  HostScreen underHost = HostScreen::None;
+  int underScreen = 0;
+  std::string recapHead;
+  std::vector<hwreadings::JournalLine> recapJournal;
+  std::string unopenableText;
 
   // The book's readings; the open one is readingNumber (0 while choosing).
   hwreadings::Index readings;
@@ -142,6 +164,9 @@ class HerneswayReaderActivity final : public ReaderActivity {
 
   std::string readingsDir() const;
   std::string savePath(uint16_t number) const;
+  hernesway::HwStatus openStatus = hernesway::HwStatus::Ok;
+  bool bookFileMissing = false;
+  bool restoreFailed = false;
   bool openCore();
   void closeCore();
   bool loadReadingsIndex();
@@ -153,10 +178,22 @@ class HerneswayReaderActivity final : public ReaderActivity {
   void drawTurningCue() const;
   bool inputActive() const;
   void showHost(HostScreen screen);
+  void toggleMenu();
+  void continueReading();
+  HostScreen readingHost() const { return isOverlay(host) ? underHost : host; }
+  int readingScreen() const { return isOverlay(host) ? underScreen : screenIndex; }
+  void showUnopenable(std::string text);
+  bool backPressed() const;
+  void openTextSettings();
+  void buildRecap();
+  void layoutJournal();
+  void setSleepCard();
+  std::vector<hwreadings::JournalLine> readJournal(uint32_t last) const;
   void leaveEndOfDay();
   void hostAction(uint32_t code);
   void layoutHost();
   int hostRowCount() const;
+  bool hostRowsSelectable() const;
   bool page(hernesway::HwPageView& out) const;
   int availableChoices(const hernesway::HwPageView& p) const;
   bool onLastScreen() const { return screenIndex >= static_cast<int>(screens.size()) - 1; }
@@ -168,6 +205,8 @@ class HerneswayReaderActivity final : public ReaderActivity {
   void logTurn(const char* what, uint32_t fromPage, uint32_t ms, uint32_t pages);
 
   bool loadBook() override;
+  bool handleLoadFailure() override;
+  bool inputOverPage() const override;
   std::string getBookTitle() const override { return title; }
   bool handleFormatInput() override;
   void renderBook() override;
@@ -180,6 +219,9 @@ class HerneswayReaderActivity final : public ReaderActivity {
   ~HerneswayReaderActivity() override;
 
   void onExit() override;
+  void prepareForSleep() override;
+  bool handleHomeGesture() override;
+  bool remoteShortcut(bool readerMenu) override;
   bool pageTurn(bool isForward) override;
   bool skipPages(int amount) override { return pageTurn(amount > 0); }
   // End of Book is a Hernesway host screen, so CrossPoint's end-of-book menu is never used.

@@ -26,6 +26,7 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "activities/reader/HerneswaySleepScreen.h"
 #include "activities/reader/ReaderUtils.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -734,6 +735,13 @@ void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
 
 void SleepActivity::onEnter() {
   Activity::onEnter();
+
+  // Hernesway fork: a Hernesway book sleeps on its own screen, whatever the sleep setting.
+  if (APP_STATE.lastSleepFromReader && FsHelpers::hasHwbExtension(APP_STATE.openEpubPath) &&
+      hernesway_sleep::available()) {
+    display.setInverted(false);
+    if (hernesway_sleep::render(renderer)) return;
+  }
 
   const bool renderQuickResume =
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||

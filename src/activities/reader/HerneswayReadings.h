@@ -4,21 +4,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <functional>
 #include <string>
 #include <vector>
 
 // Hernesway host bookkeeping with no device dependencies, so it can be tested
-// natively: the Readings index and the end-of-day rule.
+// natively: the Readings index, the end-of-day rule and the "Last time…" recap.
 namespace hwreadings {
 
 // The host screen a reading was left on, kept with its page.
 enum class HostState : uint8_t { None = 0, EndOfDay = 1, EndOfBook = 2 };
 
 // One reading of a book. Its Core save is <dir>/r<number>.hws2 and is the
-// truth; the index only caches labels and host presentation for its page.
+// truth for the story; the index keeps labels, host presentation for its page,
+// and when it was last read.
 struct Entry {
   uint16_t number = 0;
-  int64_t begun = 0;  // epoch seconds; 0 when the clock was unknown
+  int64_t begun = 0;     // epoch seconds; 0 when the clock was unknown
+  int64_t lastRead = 0;  // epoch seconds of the last save; -1 read with no clock; 0 never
   bool finished = false;
   uint32_t page = 0;
   uint16_t screen = 0;
@@ -56,6 +59,8 @@ inline std::string clean(const std::string& s) {
 //   HWRIDX 1
 //   current <n>
 //   R <n> <begun> <finished> <page> <screen> <host>\t<summary>\t<eodTitle>
+//   L <n> <lastRead>
+// L lines came later; readers that predate them skip them.
 inline std::string serialize(const Index& idx) {
   std::string out = "HWRIDX 1\ncurrent " + std::to_string(idx.current) + "\n";
   char buf[96];
@@ -64,6 +69,11 @@ inline std::string serialize(const Index& idx) {
                   unsigned(e.finished), static_cast<unsigned long>(e.page), unsigned(e.screen), unsigned(e.hostState));
     out += buf;
     out += clean(e.summary) + "\t" + clean(e.endOfDayTitle) + "\n";
+  }
+  for (const auto& e : idx.entries) {
+    if (e.lastRead == 0) continue;
+    std::snprintf(buf, sizeof(buf), "L %u %lld\n", unsigned(e.number), static_cast<long long>(e.lastRead));
+    out += buf;
   }
   return out;
 }
@@ -106,6 +116,12 @@ inline bool parse(const std::string& text, Index& idx) {
       e.summary = line.substr(tab1 + 1, tab2 == std::string::npos ? std::string::npos : tab2 - tab1 - 1);
       if (tab2 != std::string::npos) e.endOfDayTitle = line.substr(tab2 + 1);
       idx.entries.push_back(std::move(e));
+    } else if (line.compare(0, 2, "L ") == 0) {
+      unsigned number = 0;
+      long long lastRead = 0;
+      if (std::sscanf(line.c_str() + 2, "%u %lld", &number, &lastRead) == 2 && number <= 0xFFFF) {
+        if (Entry* e = idx.find(static_cast<uint16_t>(number))) e->lastRead = lastRead;
+      }
     }
   }
   if (!header) return false;
@@ -171,6 +187,101 @@ inline std::string rowLabel(const Entry& e) {
     t += " \xC2\xB7 " + e.summary;
   }
   return t;
+}
+
+// ---------------------------------------------------------------------------
+// "Last time…": a one-screen recap before the page.
+
+constexpr int64_t RECAP_GAP_SECONDS = 8 * 60 * 60;
+constexpr size_t RECAP_SHORT_ENTRY = 90;  // bytes; a shorter newest entry brings the one before
+
+// Due after a known gap of 8 hours or more, or on the first opening after a
+// power-on that lost the time (the gap is then unknown).
+inline bool recapDue(int64_t now, int64_t lastRead, bool firstOpenAfterUntrustedPowerOn) {
+  if (now > 0 && lastRead > 0 && now - lastRead >= RECAP_GAP_SECONDS) return true;
+  return firstOpenAfterUntrustedPowerOn && lastRead != 0;
+}
+
+struct JournalLine {
+  uint16_t day = 0;
+  std::string text;
+};
+
+// A journal entry's text without the "Day N" it starts with ("Day 3\n…" or
+// "Day 9: …"); the host shows the Day itself. Line breaks become spaces.
+inline std::string journalBody(const std::string& text) {
+  size_t i = 0;
+  if (text.compare(0, 4, "Day ") == 0) {
+    size_t j = 4;
+    while (j < text.size() && text[j] >= '0' && text[j] <= '9') j++;
+    if (j > 4 && (j == text.size() || text[j] == '\n' || text[j] == ':')) {
+      i = j;
+      while (i < text.size() && (text[i] == '\n' || text[i] == ':' || text[i] == ' ')) i++;
+    }
+  }
+  std::string out = text.substr(i);
+  for (auto& c : out) {
+    if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+  }
+  return out;
+}
+
+// Splits text after each sentence end (. ! ? and any closing quotes).
+inline std::vector<std::string> sentences(const std::string& text) {
+  std::vector<std::string> out;
+  size_t start = 0;
+  size_t i = 0;
+  while (i < text.size()) {
+    const char c = text[i++];
+    if (c != '.' && c != '!' && c != '?') continue;
+    while (i < text.size() && (text[i] == '"' || text[i] == '\'' || text[i] == ')')) i++;
+    // Closing curly quotes (U+2019, U+201D).
+    while (i + 2 < text.size() && static_cast<unsigned char>(text[i]) == 0xE2 &&
+           static_cast<unsigned char>(text[i + 1]) == 0x80 &&
+           (static_cast<unsigned char>(text[i + 2]) == 0x99 || static_cast<unsigned char>(text[i + 2]) == 0x9D)) {
+      i += 3;
+    }
+    if (i < text.size() && text[i] != ' ') continue;
+    out.push_back(text.substr(start, i - start));
+    while (i < text.size() && text[i] == ' ') i++;
+    start = i;
+  }
+  if (start < text.size()) out.push_back(text.substr(start));
+  return out;
+}
+
+// The recap text: the newest journal entry, with the one before it when the
+// newest is short. `fits` says whether a text fits the recap's lines. Text
+// that doesn't fit keeps its leading sentences; it is never cut mid-sentence
+// unless a single sentence is too long, and then it ends at a whole word.
+inline std::string recapText(const std::vector<JournalLine>& journal,
+                             const std::function<bool(const std::string&)>& fits) {
+  if (journal.empty()) return "";
+  const std::string& newest = journal.back().text;
+  if (newest.size() < RECAP_SHORT_ENTRY && journal.size() >= 2) {
+    const std::string both = journal[journal.size() - 2].text + " " + newest;
+    if (fits(both)) return both;
+  }
+  if (fits(newest)) return newest;
+  std::string kept;
+  for (const auto& s : sentences(newest)) {
+    const std::string next = kept.empty() ? s : kept + " " + s;
+    if (!fits(next)) break;
+    kept = next;
+  }
+  if (!kept.empty()) return kept;
+  // One long sentence: whole words, then an ellipsis.
+  std::string words;
+  size_t pos = 0;
+  while (pos < newest.size()) {
+    size_t end = newest.find(' ', pos);
+    if (end == std::string::npos) end = newest.size();
+    const std::string next = (words.empty() ? "" : words + " ") + newest.substr(pos, end - pos);
+    if (!fits(next + "\xE2\x80\xA6")) break;
+    words = next;
+    pos = end + 1;
+  }
+  return words.empty() ? "" : words + "\xE2\x80\xA6";
 }
 
 }  // namespace hwreadings

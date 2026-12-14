@@ -735,8 +735,17 @@ sit at the end of the last screen.
   down there is a natural place to stop.
 - **Readings:** with two or more readings, the book opens on a list of them (most recent first and
   highlighted). Choose one to carry on, or "Begin a new reading". End of Book offers "Begin a new reading" or
-  Home. Your progress is saved after every turn in `/hernesway/readings/<book-id>/`.
-- Home leaves the book; reopening it returns you to the same screen.
+  Library. Your progress is saved as you read, in `/hernesway/readings/<book-id>/`.
+- **Menu:** Home (on its default setting) or Back opens the Hernesway menu: Continue reading, Journal, Readings, Settings (the reader's
+  text settings) and Library. Back goes up one level, and from the menu returns to your page. **Library** is
+  the way out of the book; reopening it returns you to the same screen.
+- **Journal:** the journal so far, by Day, newest Day first. Next and Prev page through it.
+- **Sleep screen:** with a Hernesway book open, the device sleeps on a Hernesway screen showing the Day,
+  place, time and weather, whatever the sleep-screen setting.
+- **"Last time…":** after 8 hours or more away, or on the first opening after the device was switched off and
+  lost the time, a short recap from your journal comes before your page. Any press or tap continues.
+- **A book that can't be opened** shows a message and a way back. A reading whose save can't be restored is
+  set aside as `rN.hws2.old` (or `.old2`, `.old3`…; never deleted) and leaves the list, and you can begin a new reading.
 
 ## 5. Reader Menu
 

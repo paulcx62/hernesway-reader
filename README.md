@@ -17,7 +17,12 @@ CrossPoint project. Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · 
 - **Turning back** re-reads only, as far as the first page after your last real choice.
 - **End of the day:** each night closes with a quiet "End of Day" screen before the next morning.
 - **Readings:** a book can hold several readings. With two or more, opening the book lists them; End of Book
-  offers "Begin a new reading". Saves live in `/hernesway/readings/<book-id>/` on the SD card.
+  offers "Begin a new reading". Saves live in `/hernesway/readings/<book-id>/` on the SD card. A save that
+  can't be restored is kept as `.old` and never deleted.
+- **Menu, Journal, sleep screen and "Last time…":** Home or Back opens a Hernesway menu (Continue reading,
+  Journal, Readings, Settings, Library); the device sleeps on a Hernesway screen with the Day and place; after
+  8 hours away a short recap from the journal comes first. For testing, an empty file `/hernesway/always-recap`
+  shows the recap on every opening of a reading past its first page.
 
 ### What it needs
 

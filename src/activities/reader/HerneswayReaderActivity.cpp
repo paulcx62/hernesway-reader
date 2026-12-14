@@ -2,11 +2,13 @@
 
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
+#include <HalClock.h>
 #include <HalStorage.h>
 #include <Logging.h>
 #include <TrustedTime.h>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
+#include <esp_system.h>
 #include <hernesway/dev_pubkey.h>
 
 #include <algorithm>
@@ -15,8 +17,11 @@
 #include <cstring>
 
 #include "CrossPointSettings.h"
+#include "HerneswaySleepScreen.h"
 #include "ReaderUtils.h"
+#include "SdCardFontSystem.h"
 #include "activities/RenderLock.h"
+#include "activities/settings/TextSettingsActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
@@ -25,6 +30,22 @@ using namespace hernesway;
 namespace {
 constexpr const char* TAG = "HWB";
 constexpr const char* READINGS_DIR = "/hernesway/readings";
+// Present on the card: show "Last time…" on every opening of a reading past its first page (for testing).
+constexpr const char* ALWAYS_RECAP_PATH = "/hernesway/always-recap";
+// The recap's journal summary is at most this many lines.
+constexpr int RECAP_LINES = 3;
+// Menu rows in order; highlights name the row, not a number.
+enum MenuRow : uint8_t { MENU_CONTINUE, MENU_JOURNAL, MENU_READINGS, MENU_SETTINGS, MENU_LIBRARY };
+
+// True for the first opening of a reading after a power-on when the clock can't
+// be trusted (no RTC), so the time away is unknown. Read lazily, after the IDF
+// has recorded the reset reason.
+bool takeFirstOpenAfterUntrustedPowerOn() {
+  static bool pending = esp_reset_reason() == ESP_RST_POWERON && !halClock.isAvailable();
+  const bool was = pending;
+  pending = false;
+  return was;
+}
 // Story styles: REGULAR, BOLD and ITALIC.
 constexpr uint8_t STYLE_MASK = 0x07;
 // Core's block cache (S4 v2 ruling, 11 Dec 2026). Raise to 2 MB if hub turns feel slow.
@@ -289,8 +310,10 @@ std::string HerneswayReaderActivity::savePath(const uint16_t number) const {
 }
 
 bool HerneswayReaderActivity::openCore() {
+  openStatus = HwStatus::Ok;
   if (!Storage.openFileForRead(TAG, bookPath, bookFile)) {
     LOG_ERR(TAG, "Cannot open %s", bookPath.c_str());
+    bookFileMissing = true;
     return false;
   }
   savedExtmemThreshold = EXTMEM_THRESHOLD_DEFAULT;
@@ -316,6 +339,7 @@ bool HerneswayReaderActivity::openCore() {
   onCore([&] { st = openBook(platform, cfg, &book); });
   if (st != HwStatus::Ok) {
     LOG_ERR(TAG, "openBook failed: %d", int(st));
+    openStatus = st;
     book = nullptr;
     return false;
   }
@@ -410,11 +434,16 @@ void HerneswayReaderActivity::closeCurrentReading() {
 }
 
 bool HerneswayReaderActivity::openReading(const uint16_t number) {
+  // Turns within a page and stepping through a multi-page turn aren't saved as they happen: keep the open reading's
+  // place.
+  saveProgress();
   closeCurrentReading();
+  restoreFailed = false;
   const std::string path = savePath(number);
   recoverBackup(path);
   HalFile f;
-  if (Storage.exists(path.c_str()) && Storage.openFileForRead(TAG, path, f)) {
+  const bool hadSave = Storage.exists(path.c_str());
+  if (hadSave && Storage.openFileForRead(TAG, path, f)) {
     const size_t len = f.fileSize();
     auto* buf = static_cast<uint8_t*>(heap_caps_malloc(len ? len : 1, MALLOC_CAP_SPIRAM));
     size_t got = 0;
@@ -431,12 +460,27 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
     heap_caps_free(buf);
     if (st != HwStatus::Ok) {
       reading = nullptr;
-      // Keep the unreadable save beside the new one rather than losing it.
-      const std::string old = path + ".old";
-      Storage.remove(old.c_str());
-      Storage.rename(path.c_str(), old.c_str());
+      restoreFailed = true;
+      // The unreadable save is set aside under a free .old name, never deleted, and leaves the list.
+      // If it can't be moved it stays in the list, and opening it says so again.
+      std::string old = path + ".old";
+      for (int i = 2; Storage.exists(old.c_str()) && i <= 9; i++) old = path + ".old" + std::to_string(i);
+      if (Storage.exists(old.c_str()) || !Storage.rename(path.c_str(), old.c_str())) {
+        LOG_ERR(TAG, "Reading %u could not be restored (%d) or set aside; left in place", unsigned(number), int(st));
+        return false;
+      }
       LOG_ERR(TAG, "Reading %u could not be restored (%d); kept as %s", unsigned(number), int(st), old.c_str());
+      readings.entries.erase(std::remove_if(readings.entries.begin(), readings.entries.end(),
+                                            [&](const hwreadings::Entry& e) { return e.number == number; }),
+                             readings.entries.end());
+      if (readings.current == number) readings.current = readings.entries.empty() ? 0 : readings.entries.back().number;
+      saveReadingsIndex();
+      return false;
     }
+  } else if (hadSave) {
+    LOG_ERR(TAG, "Reading %u: save could not be opened", unsigned(number));
+    restoreFailed = true;
+    return false;
   }
 
   hwreadings::Entry* entry = readings.find(number);
@@ -446,7 +490,7 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
     entry->number = number;
   }
   if (!reading) {
-    // No usable save: begin this reading afresh under the same number.
+    // No save yet: begin this reading under its number.
     char readingId[24];
     std::snprintf(readingId, sizeof(readingId), "x4-%08lx", static_cast<unsigned long>(esp_random()));
     HwStatus st = HwStatus::ErrInternal;
@@ -462,16 +506,21 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
     LOG_INF(TAG, "Reading %u begun (%s)", unsigned(number), readingId);
   }
 
+  const int64_t lastRead = entry->lastRead;
   readingNumber = number;
   readings.current = number;
   host = HostScreen::None;
+  underHost = HostScreen::None;
+  underScreen = 0;
   hostLaidOut = false;
   highlight = -1;
   screenIndex = 0;
   laidOutPending = true;
   fullRefreshNext = true;
   HwPageView p{};
+  uint32_t openedPage = 0;
   if (page(p)) {
+    openedPage = p.pageIndex;
     // The screen and any end-of-day pause belong to the saved page only.
     if (entry->page == p.pageIndex) {
       screenIndex = entry->screen;
@@ -486,17 +535,21 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
     }
     LOG_INF(TAG, "Reading %u at page %u (day %u)", unsigned(number), unsigned(p.pageIndex), p.header.day);
   }
+  const bool due = hwreadings::recapDue(trustedtime::trustedNow(), lastRead, takeFirstOpenAfterUntrustedPowerOn()) ||
+                   (openedPage > 0 && Storage.exists(ALWAYS_RECAP_PATH));
+  if (due) buildRecap();
   saveProgress();
   return true;
 }
 
 bool HerneswayReaderActivity::startNewReading() {
-  saveProgress();
   // Never reuse a number that has a save on the card, even one the index has lost.
   uint16_t number = readings.nextNumber();
-  while (Storage.exists(savePath(number).c_str()) || Storage.exists((savePath(number) + ".bak").c_str())) number++;
-  readings.entries.push_back(hwreadings::Entry{});
-  readings.entries.back().number = number;
+  while (Storage.exists(savePath(number).c_str()) || Storage.exists((savePath(number) + ".bak").c_str()) ||
+         Storage.exists((savePath(number) + ".old").c_str())) {
+    number++;
+  }
+  // openReading saves the open reading, then adds the new entry, so a failed start leaves none in the index.
   if (openReading(number)) return true;
   readings.entries.erase(std::remove_if(readings.entries.begin(), readings.entries.end(),
                                         [&](const hwreadings::Entry& e) { return e.number == number; }),
@@ -536,11 +589,15 @@ void HerneswayReaderActivity::saveProgress() {
       e->summary = head1;
       e->page = p.pageIndex;
     }
-    e->screen = static_cast<uint16_t>(std::max(screenIndex, 0));
-    e->hostState = host == HostScreen::EndOfDay    ? hwreadings::HostState::EndOfDay
-                   : host == HostScreen::EndOfBook ? hwreadings::HostState::EndOfBook
-                                                   : hwreadings::HostState::None;
-    e->endOfDayTitle = host == HostScreen::EndOfDay ? endOfDayTitle : std::string();
+    const HostScreen placeHost = readingHost();
+    e->screen = static_cast<uint16_t>(std::max(readingScreen(), 0));
+    e->hostState = placeHost == HostScreen::EndOfDay    ? hwreadings::HostState::EndOfDay
+                   : placeHost == HostScreen::EndOfBook ? hwreadings::HostState::EndOfBook
+                                                        : hwreadings::HostState::None;
+    e->endOfDayTitle = placeHost == HostScreen::EndOfDay ? endOfDayTitle : std::string();
+    // -1: read, but the clock was unknown (the recap then falls back to power-on).
+    const int64_t now = trustedtime::trustedNow();
+    e->lastRead = now > 0 ? now : (e->lastRead > 0 ? e->lastRead : -1);
     readings.current = readingNumber;
     saveReadingsIndex();
   }
@@ -560,6 +617,11 @@ bool HerneswayReaderActivity::loadBook() {
     ok = startNewReading();
   } else if (readings.entries.size() == 1) {
     ok = openReading(readings.entries.front().number);
+    if (!ok && restoreFailed) {
+      // The book stays open so the reader can begin again.
+      showUnopenable("This reading can\xE2\x80\x99t be opened. Its save has been kept on the card.");
+      return true;
+    }
   } else {
     showHost(HostScreen::Readings);
   }
@@ -567,6 +629,23 @@ bool HerneswayReaderActivity::loadBook() {
     closeCore();
     return false;
   }
+  return true;
+}
+
+// A book that can't be opened gets a message and a way back, not a silent return to the library.
+bool HerneswayReaderActivity::handleLoadFailure() {
+  if (bookFileMissing) {
+    showUnopenable("This book can\xE2\x80\x99t be found on the card.");
+  } else if (openStatus == HwStatus::ErrBadSignature || openStatus == HwStatus::ErrBadMagic) {
+    showUnopenable("This book can\xE2\x80\x99t be opened. It isn\xE2\x80\x99t a signed Hernesway book.");
+  } else if (openStatus == HwStatus::ErrUnsupportedVersion) {
+    showUnopenable("This book needs a newer version of Hernesway Reader.");
+  } else if (openStatus != HwStatus::Ok) {
+    showUnopenable("This book can\xE2\x80\x99t be opened. The file may be damaged.");
+  } else {
+    showUnopenable("This book can\xE2\x80\x99t be opened just now. Try again after restarting the reader.");
+  }
+  requestUpdate();
   return true;
 }
 
@@ -758,15 +837,155 @@ void HerneswayReaderActivity::logTurn(const char* what, const uint32_t fromPage,
 // Host screens
 
 void HerneswayReaderActivity::showHost(const HostScreen screen) {
+  // Entering an overlay from the reading's own screen keeps that screen for Continue.
+  if (isOverlay(screen) && !isOverlay(host)) {
+    underHost = host;
+    underScreen = screenIndex;
+  }
   host = screen;
   hostLaidOut = false;
   highlight = -1;
   screenIndex = 0;
   fullRefreshNext = true;
-  if (screen == HostScreen::Readings) {
-    // Most recent reading first, already highlighted: one tap or long press opens it.
+  if (screen == HostScreen::Readings || screen == HostScreen::Menu) {
+    // The first row is already highlighted: one tap or long press takes it.
     highlight = 0;
   }
+}
+
+void HerneswayReaderActivity::continueReading() {
+  recapJournal.clear();
+  host = underHost;
+  hostLaidOut = false;
+  highlight = -1;
+  screenIndex = underHost == HostScreen::None ? underScreen : 0;
+  laidOutPending = true;
+  fullRefreshNext = true;
+  underHost = HostScreen::None;
+  underScreen = 0;
+}
+
+void HerneswayReaderActivity::showUnopenable(std::string text) {
+  unopenableText = std::move(text);
+  showHost(HostScreen::Unopenable);
+  highlight = 0;
+}
+
+// Back from a screen goes one level up: page -> menu -> page; Journal or Readings -> menu.
+// Mirrors ReaderUtils::handleBackNavigation's test so a long press is caught too.
+bool HerneswayReaderActivity::backPressed() const {
+  if (mappedInput.wasBackGesture()) return false;
+  const bool sharedWithPower = BoardConfig::ACTIVE.input.back == BoardConfig::ACTIVE.input.power &&
+                               BoardConfig::ACTIVE.input.back != BoardConfig::PIN_UNASSIGNED;
+  return (!sharedWithPower &&
+          mappedInput.wasLongPressed(MappedInputManager::Button::Back, ReaderUtils::GO_BACK_OR_HOME_MS)) ||
+         (mappedInput.wasReleased(MappedInputManager::Button::Back) &&
+          (!sharedWithPower || mappedInput.getHeldTime() < ReaderUtils::GO_BACK_OR_HOME_MS));
+}
+
+bool HerneswayReaderActivity::handleHomeGesture() {
+  if (!reading) return false;  // nothing to come back to: Home leaves as usual
+  toggleMenu();
+  return true;
+}
+
+// A Bluetooth remote's reader-menu button opens the Hernesway menu; while it is open the remote's
+// buttons act on its rows, so this never closes it.
+bool HerneswayReaderActivity::remoteShortcut(const bool readerMenu) {
+  if (!readerMenu || !reading) return false;
+  toggleMenu();
+  return true;
+}
+
+void HerneswayReaderActivity::toggleMenu() {
+  RenderLock lock(*this);
+  if (host == HostScreen::Menu) {
+    continueReading();
+  } else {
+    showHost(HostScreen::Menu);
+  }
+  requestUpdate();
+}
+
+// A Bluetooth remote acts as the buttons over host screens and while the input
+// guard holds, so the guard and the menu rows see its presses.
+bool HerneswayReaderActivity::inputOverPage() const {
+  return inputGuard || (isOverlay(host) && host != HostScreen::Journal);
+}
+
+void HerneswayReaderActivity::openTextSettings() {
+  startActivityForResult(std::make_unique<TextSettingsActivity>(renderer, mappedInput, &sdFontSystem.registry(),
+                                                                TextSettingsActivity::Tab::Family),
+                         [this](const ActivityResult&) {
+                           // Runs after the activity manager has released the render lock.
+                           RenderLock lock(*this);
+                           // The font or margins may have changed.
+                           applyInitialOrientation();
+                           laidOutPending = true;
+                           showHost(HostScreen::Menu);
+                           highlight = MENU_SETTINGS;
+                           requestUpdate();
+                         });
+}
+
+// The journal's entries, oldest first, without their leading "Day N"; only the newest `last` when non-zero.
+std::vector<hwreadings::JournalLine> HerneswayReaderActivity::readJournal(const uint32_t last) const {
+  std::vector<hwreadings::JournalLine> journal;
+  if (!reading) return journal;
+  onCore([&] {
+    uint32_t n = 0;
+    if (journalCount(reading, &n) != HwStatus::Ok) return;
+    const uint32_t from = (last != 0 && n > last) ? n - last : 0;
+    journal.reserve(n - from);
+    for (uint32_t i = from; i < n; i++) {
+      HwJournalEntryView e{};
+      if (journalEntry(reading, i, &e) == HwStatus::Ok) {
+        journal.push_back({e.day, hwreadings::journalBody(view(e.text))});
+      }
+    }
+  });
+  return journal;
+}
+
+// "Last time…": the place now, and a short summary from the journal.
+void HerneswayReaderActivity::buildRecap() {
+  HwPageView p{};
+  if (!page(p)) return;
+  // recapText uses at most the newest two entries.
+  std::vector<hwreadings::JournalLine> journal = readJournal(2);
+  std::string head2;
+  headerLines(p.header, recapHead, head2);
+  if (host == HostScreen::EndOfDay && !endOfDayTitle.empty()) recapHead = endOfDayTitle;
+  // The summary is fitted to the font when the screen is laid out (layoutHost).
+  recapJournal = std::move(journal);
+  LOG_INF(TAG, "Last time: %u journal entries", unsigned(recapJournal.size()));
+  showHost(HostScreen::Recap);
+}
+
+// What the sleep screen shows; HerneswaySleepScreen draws it after the reader has closed, in the same boot.
+void HerneswayReaderActivity::setSleepCard() {
+  hernesway_sleep::clearCard();
+  if (!reading) return;
+  std::string first, second;
+  if (readingHost() == HostScreen::EndOfDay && !endOfDayTitle.empty()) {
+    first = endOfDayTitle;
+  } else {
+    HwPageView p{};
+    if (!page(p)) return;
+    headerLines(p.header, first, second);
+  }
+  hernesway_sleep::setCard(std::move(first), std::move(second));
+}
+
+void HerneswayReaderActivity::prepareForSleep() {
+  ReaderActivity::prepareForSleep();
+  setSleepCard();
+}
+
+// Rows taken with a highlight and Confirm. A single row normally follows Next;
+// the can't-open screen has no page to turn, so its single row is selectable too.
+bool HerneswayReaderActivity::hostRowsSelectable() const {
+  return hostRowCount() >= 2 || (host == HostScreen::Unopenable && hostRowCount() == 1);
 }
 
 int HerneswayReaderActivity::hostRowCount() const {
@@ -774,9 +993,14 @@ int HerneswayReaderActivity::hostRowCount() const {
   return static_cast<int>(screens.back().choiceRows.size());
 }
 
-// Host strings are English and not in the i18n tables: the book is English, and
-// fork-only keys would conflict with every upstream sync.
+// Hernesway host strings (here, in the Journal, the turning cue and HerneswaySleepScreen)
+// are English and not in the i18n tables: the book is English, and fork-only keys
+// would conflict with every upstream sync.
 void HerneswayReaderActivity::layoutHost() {
+  if (host == HostScreen::Journal) {
+    layoutJournal();
+    return;
+  }
   screens.clear();
   const int fontId = SETTINGS.getReaderFontId();
   int top, right, bottom, left;
@@ -789,9 +1013,51 @@ void HerneswayReaderActivity::layoutHost() {
   const int space = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
 
   std::string heading;
+  std::string bodyLead;  // bold, before the body
   std::string body;
   std::vector<std::pair<std::string, uint32_t>> rows;
   switch (host) {
+    case HostScreen::Menu: {
+      heading = "Hernesway";
+      if (underHost == HostScreen::EndOfDay) {
+        bodyLead = endOfDayTitle;
+      } else {
+        HwPageView p{};
+        std::string second;
+        if (page(p)) headerLines(p.header, bodyLead, second);
+      }
+      rows.push_back({"Continue reading", rowCode(ROW_CONTINUE)});
+      rows.push_back({"Journal", rowCode(ROW_JOURNAL)});
+      rows.push_back({"Readings", rowCode(ROW_READINGS)});
+      rows.push_back({"Settings", rowCode(ROW_SETTINGS)});
+      rows.push_back({"Library", rowCode(ROW_HOME)});
+      break;
+    }
+    case HostScreen::Recap: {
+      heading = "Last time\xE2\x80\xA6";
+      bodyLead = recapHead;
+      if (renderer.isSdCardFont(fontId)) {
+        std::string all;
+        for (const auto& j : recapJournal) all += j.text + " ";
+        renderer.ensureSdCardFontReady(fontId, all.c_str(), STYLE_MASK);
+      }
+      const auto fits = [&](const std::string& text) {
+        return renderer.wrappedText(fontId, text.c_str(), width, RECAP_LINES + 1).size() <= size_t(RECAP_LINES);
+      };
+      body = hwreadings::recapText(recapJournal, fits);
+      rows.push_back({"Continue reading", rowCode(ROW_CONTINUE)});
+      break;
+    }
+    case HostScreen::Unopenable:
+      heading = unopenableText;
+      if (book) {
+        rows.push_back({"Begin a new reading", rowCode(ROW_CONFIRM_NEW)});
+        if (!readings.entries.empty()) rows.push_back({"Readings", rowCode(ROW_READINGS)});
+      }
+      rows.push_back({"Back to Library", rowCode(ROW_HOME)});
+      break;
+    case HostScreen::Journal:
+      return;
     case HostScreen::EndOfDay:
       heading = endOfDayTitle;
       rows.push_back({"Begin the next morning", rowCode(ROW_MORNING)});
@@ -799,7 +1065,7 @@ void HerneswayReaderActivity::layoutHost() {
     case HostScreen::EndOfBook:
       heading = "The end of this reading";
       rows.push_back({"Begin a new reading", rowCode(ROW_NEW_READING)});
-      rows.push_back({"Home", rowCode(ROW_HOME)});
+      rows.push_back({"Library", rowCode(ROW_HOME)});
       break;
     case HostScreen::Readings: {
       heading = "Readings";
@@ -831,7 +1097,7 @@ void HerneswayReaderActivity::layoutHost() {
   }
 
   if (renderer.isSdCardFont(fontId)) {
-    std::string all = heading + " " + body;
+    std::string all = heading + " " + bodyLead + " " + body;
     for (const auto& r : rows) all += " " + r.first;
     renderer.ensureSdCardFontReady(fontId, all.c_str(), STYLE_MASK);
   }
@@ -859,6 +1125,10 @@ void HerneswayReaderActivity::layoutHost() {
   run(tokenize(heading, EpdFontFamily::BOLD), screen.words, 0, y);
   screen.ruleY = static_cast<int16_t>(y + lineHeight / 4);
   y += lineHeight;
+  if (!bodyLead.empty()) {
+    run(tokenize(bodyLead, EpdFontFamily::BOLD), screen.words, 0, y);
+    y += lineHeight / 2;
+  }
   if (!body.empty()) {
     run(tokenize(body, EpdFontFamily::REGULAR), screen.words, 0, y);
     y += lineHeight / 2;
@@ -883,6 +1153,82 @@ void HerneswayReaderActivity::layoutHost() {
     }
     y += row.height;
     screen.choiceRows.push_back(std::move(row));
+  }
+  screens.push_back(std::move(screen));
+  hostLaidOut = true;
+}
+
+// The Journal: Days newest first, each Day's entries in the order they were written.
+// Paged like a story page; the running head on later screens reads "Journal".
+void HerneswayReaderActivity::layoutJournal() {
+  screens.clear();
+  const std::vector<hwreadings::JournalLine> journal = readJournal(0);
+  // Group by Day, newest Day first.
+  std::vector<std::pair<uint16_t, std::vector<std::string>>> days;
+  for (auto it = journal.rbegin(); it != journal.rend(); ++it) {
+    if (days.empty() || days.back().first != it->day) days.push_back({it->day, {}});
+    days.back().second.insert(days.back().second.begin(), it->text);
+  }
+
+  const int fontId = SETTINGS.getReaderFontId();
+  if (renderer.isSdCardFont(fontId)) {
+    std::string all = "Journal Day Nothing written yet.";
+    for (const auto& j : journal) all += " " + j.text;
+    renderer.ensureSdCardFontReady(fontId, all.c_str(), STYLE_MASK);
+  }
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int margin = SETTINGS.screenMargin;
+  const int x0 = left + margin;
+  const int width = renderer.getScreenWidth() - left - right - 2 * margin;
+  const int y0 = top + margin;
+  const int yMax = renderer.getScreenHeight() - bottom - margin;
+  const int lineHeight = renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression());
+  const int smallLine = renderer.getLineHeight(SMALL_FONT_ID);
+  const int space = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
+  runningHead = "Journal";
+
+  Screen screen;
+  int y = y0;
+  auto newScreen = [&]() {
+    screens.push_back(std::move(screen));
+    screen = Screen{};
+    screen.ruleY = static_cast<int16_t>(y0 + smallLine + lineHeight / 4);
+    y = y0 + smallLine + lineHeight / 2;
+  };
+  // Lays out one paragraph, moving to a new screen at the foot.
+  auto paragraph = [&](const std::string& text, EpdFontFamily::Style style) {
+    const auto tokens = tokenize(text, style);
+    size_t i = 0;
+    while (i < tokens.size()) {
+      if (y + lineHeight > yMax) newScreen();
+      int x = x0;
+      size_t j = i;
+      while (j < tokens.size()) {
+        const int w = renderer.getTextAdvanceX(fontId, tokens[j].text.c_str(), tokens[j].style);
+        if (j > i && x + w > x0 + width) break;
+        screen.words.push_back({static_cast<int16_t>(x), static_cast<int16_t>(y), tokens[j].style, tokens[j].text});
+        x += w + space;
+        j++;
+      }
+      y += lineHeight;
+      i = j;
+    }
+  };
+
+  paragraph("Journal", EpdFontFamily::BOLD);
+  screen.ruleY = static_cast<int16_t>(y + lineHeight / 4);
+  y += lineHeight / 2;
+  if (days.empty()) paragraph("Nothing written yet.", EpdFontFamily::ITALIC);
+  for (const auto& day : days) {
+    // Keep a Day's heading with its first line.
+    if (y + 2 * lineHeight > yMax) newScreen();
+    paragraph("Day " + std::to_string(day.first), EpdFontFamily::BOLD);
+    for (const auto& text : day.second) {
+      paragraph(text, EpdFontFamily::REGULAR);
+      y += lineHeight / 3;
+    }
+    y += lineHeight / 2;
   }
   screens.push_back(std::move(screen));
   hostLaidOut = true;
@@ -919,10 +1265,32 @@ void HerneswayReaderActivity::hostAction(const uint32_t code) {
       showHost(HostScreen::Readings);
       break;
     case ROW_OPEN:
-      if (!openReading(arg)) showHost(HostScreen::Readings);
+      if (reading && arg == readingNumber && isOverlay(host)) {
+        continueReading();
+        break;
+      }
+      if (!openReading(arg)) {
+        if (restoreFailed) {
+          showUnopenable("This reading can\xE2\x80\x99t be opened. Its save has been kept on the card.");
+        } else {
+          showHost(HostScreen::Readings);
+        }
+      }
       break;
     case ROW_HOME:
       onGoHome();
+      break;
+    case ROW_CONTINUE:
+      continueReading();
+      break;
+    case ROW_JOURNAL:
+      showHost(HostScreen::Journal);
+      break;
+    case ROW_READINGS:
+      showHost(HostScreen::Readings);
+      break;
+    case ROW_SETTINGS:
+      openTextSettings();
       break;
   }
 }
@@ -931,16 +1299,20 @@ void HerneswayReaderActivity::hostAction(const uint32_t code) {
 // Turns
 
 void HerneswayReaderActivity::drawTurningCue() const {
-  // Drawn over the screen already shown; the next page replaces it.
+  // Drawn over the screen already shown, centred low; the next page replaces it.
+  // A built-in font: Core is reading the SD card on its own task meanwhile, and
+  // an SD-card font could need a glyph from the card.
   int top, right, bottom, left;
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
-  const char* text = "turning\xE2\x80\xA6";
-  const int w = renderer.getTextWidth(SMALL_FONT_ID, text);
-  const int h = renderer.getLineHeight(SMALL_FONT_ID);
-  const int x = renderer.getScreenWidth() - right - SETTINGS.screenMargin - w;
-  const int y = renderer.getScreenHeight() - bottom - h - 2;
-  renderer.fillRect(x - 6, y - 2, w + 12, h + 4, false);
-  renderer.drawText(SMALL_FONT_ID, x, y, text);
+  const char* text = "Turning the page\xE2\x80\xA6";
+  const int fontId = NOTOSANS_14_FONT_ID;
+  const int w = renderer.getTextWidth(fontId, text, EpdFontFamily::ITALIC);
+  const int h = renderer.getLineHeight(fontId);
+  const int x = (renderer.getScreenWidth() - w) / 2;
+  const int y = renderer.getScreenHeight() - bottom - SETTINGS.screenMargin - h * 2;
+  renderer.fillRect(x - 16, y - 8, w + 32, h + 16, false);
+  renderer.drawRect(x - 16, y - 8, w + 32, h + 16);
+  renderer.drawText(fontId, x, y, text, true, EpdFontFamily::ITALIC);
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   turnCueShown = true;
 }
@@ -1035,7 +1407,21 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
       if (isForward) return false;
       showHost(HostScreen::Readings);
       return true;
+    case HostScreen::Journal:
+      if (isForward) {
+        if (screenIndex + 1 >= static_cast<int>(screens.size())) return false;
+        screenIndex++;
+      } else {
+        if (screenIndex == 0) return false;
+        screenIndex--;
+      }
+      return true;
+    case HostScreen::Recap:
+      continueReading();
+      return true;
     case HostScreen::Readings:
+    case HostScreen::Menu:
+    case HostScreen::Unopenable:
       return false;
   }
 
@@ -1122,11 +1508,55 @@ bool HerneswayReaderActivity::handleFormatInput() {
       guardDiscards++;
       return true;
     }
-    if (guardDiscards > 1) LOG_INF(TAG, "Discarded input for %u frame(s) after a turn", unsigned(guardDiscards));
+    // Two frames are the hold and release of the press that made the turn; only more is worth a line.
+    if (guardDiscards > 2) LOG_INF(TAG, "Discarded input for %u frame(s) after a turn", unsigned(guardDiscards));
     inputGuard = false;
     guardDiscards = 0;
   }
   if (!reading && host == HostScreen::None) return false;
+
+  // Back, or a Home key set to open the reader menu, goes one level up. With no reading open, Back leaves as usual.
+  if (reading && (backPressed() || mappedInput.homeButtonAction() == HomeButtonAction::ReaderMenu)) {
+    RenderLock lock(*this);
+    switch (host) {
+      case HostScreen::Menu:
+      case HostScreen::Recap:
+        continueReading();
+        break;
+      case HostScreen::ConfirmNew:
+        showHost(HostScreen::Readings);
+        break;
+      case HostScreen::Journal:
+      case HostScreen::Readings: {
+        const int from = host == HostScreen::Journal ? MENU_JOURNAL : MENU_READINGS;
+        showHost(HostScreen::Menu);
+        highlight = from;
+        break;
+      }
+      default:
+        showHost(HostScreen::Menu);
+        break;
+    }
+    requestUpdate();
+    return true;
+  }
+
+  // Any press or tap leaves "Last time…" for the page.
+  if (host == HostScreen::Recap && hostLaidOut) {
+    using Btn = MappedInputManager::Button;
+    int tx = 0;
+    int ty = 0;
+    const auto front = ReaderUtils::getFrontPageTurnButtons(mappedInput);
+    const Btn buttons[] = {Btn::PageForward, Btn::PageBack, Btn::Confirm, front.next, front.previous};
+    bool any = mappedInput.wasScreenTapped(tx, ty);
+    for (const Btn b : buttons) any = any || mappedInput.wasReleased(b);
+    if (any) {
+      RenderLock lock(*this);
+      continueReading();
+      requestUpdate();
+      return true;
+    }
+  }
 
   bool choiceScreen = false;
   if (host != HostScreen::None) {
@@ -1156,7 +1586,7 @@ bool HerneswayReaderActivity::handleFormatInput() {
   if (row >= 0 && choiceScreen) {
     RenderLock lock(*this);
     const uint32_t id = screens.back().choiceRows[row].choiceId;
-    const bool several = host != HostScreen::None ? hostRowCount() >= 2 : realChoiceHere();
+    const bool several = host != HostScreen::None ? hostRowsSelectable() : realChoiceHere();
     if (!several || highlight == row) {
       activate(id);
     } else {
@@ -1167,7 +1597,7 @@ bool HerneswayReaderActivity::handleFormatInput() {
     return true;
   }
 
-  const bool several = host != HostScreen::None ? hostRowCount() >= 2 : realChoiceHere();
+  const bool several = host != HostScreen::None ? hostRowsSelectable() : realChoiceHere();
   if (!several || !onLastScreen() || screens.empty()) return false;
 
   // Buttons on a real choice. A short press of Next or Prev moves the highlight
@@ -1229,10 +1659,11 @@ bool HerneswayReaderActivity::handleFormatInput() {
 void HerneswayReaderActivity::renderBook() {
   const bool hostShown = host != HostScreen::None;
   HwPageView p{};
+  const bool paged = host == HostScreen::Journal;
   if (hostShown) {
     if (!hostLaidOut || screens.empty()) layoutHost();
     if (screens.empty()) return;
-    screenIndex = 0;
+    if (!paged) screenIndex = 0;
   } else {
     if (!page(p)) return;
     if (laidOutPending || laidOutPageIndex != p.pageIndex || laidOutAtEdge != p.atEdge || screens.empty() ||
@@ -1264,7 +1695,7 @@ void HerneswayReaderActivity::renderBook() {
   // only records the glyphs used so an SD-card font loads them in one batch,
   // then for real. Without this, each glyph is read from SD one at a time.
   auto drawContents = [&]() {
-    if (!hostShown && screenIndex > 0) renderer.drawText(SMALL_FONT_ID, x0, y0, runningHead.c_str());
+    if ((!hostShown || paged) && screenIndex > 0) renderer.drawText(SMALL_FONT_ID, x0, y0, runningHead.c_str());
     renderer.drawLine(x0, screen.ruleY, x1, screen.ruleY);
 
     // Turn-back limit mark: a short bar at the left of the first screen of the
@@ -1318,5 +1749,6 @@ void HerneswayReaderActivity::renderBook() {
     ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
   }
   highlightOnlyRefresh = false;
-  markPageRendered();
+  // A book that failed to open is not remembered as the book to reopen.
+  if (book) markPageRendered();
 }
