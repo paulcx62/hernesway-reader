@@ -2705,14 +2705,28 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
 
   detail::BinReader r{data, len, 4, false};
   uint16_t ver = r.u16();
-  r.u16(); // flags
+  uint16_t hdrFlags = r.u16();
+  (void)hdrFlags;
   uint8_t digest[32];
   r.copyBytes(digest, 32);
+  if (r.err) return HwStatus::ErrSaveFormat;
   if (ver != 1) return HwStatus::ErrUnsupportedVersion;
   if (std::memcmp(digest, book->editionDigest, 32) != 0) return HwStatus::ErrSaveDigestMismatch;
 
+  uint32_t identitySeed = r.u32();
+  uint32_t revision = r.u32();
+  uint16_t currentSeg = r.u16();
+  uint8_t completeByte = r.u8();
+  r.u8(); // pad
+  uint32_t expectedCrc = r.u32();
+  if (r.err) return HwStatus::ErrSaveFormat;
+  if (detail::crc32(data + 56, len - 56) != expectedCrc) return HwStatus::ErrSaveCorrupt;
+  if (completeByte > 1u) return HwStatus::ErrSaveCorrupt;
+  if (!book->findSegDir(currentSeg)) return HwStatus::ErrSaveCorrupt;
+
   detail::HeapScope scope(&book->heap);
   Reading* rd = detail::hwNew<Reading>(&book->heap);
+  if (!rd) return HwStatus::ErrOutOfMemory;
   auto failRd = [&](HwStatus s) -> HwStatus {
     detail::hwDelete(&book->heap, rd);
     return s;
@@ -2725,63 +2739,106 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   preReserveReadingState(rd->st);
 
   auto& st = rd->st;
-  st.identitySeed = r.u32();
-  st.revision = r.u32();
-  st.currentSeg = r.u16();
-  st.complete = r.u8() != 0;
-  r.u8(); // pad
-  uint32_t expectedCrc = r.u32();
-  if (detail::crc32(data + 56, len - 56) != expectedCrc) return failRd(HwStatus::ErrSaveCorrupt);
+  st.identitySeed = identitySeed;
+  st.revision = revision;
+  st.currentSeg = currentSeg;
+  st.complete = completeByte != 0;
 
+  const uint32_t expectedFlagBytes = (book->flagCount + 7u) / 8u;
   uint16_t flagBytes = r.u16();
+  if (r.err || flagBytes != expectedFlagBytes || !r.checkCount(flagBytes, 1u, expectedFlagBytes)) {
+    return failRd(HwStatus::ErrSaveCorrupt);
+  }
   st.flags.resize(flagBytes);
   if (flagBytes) r.copyBytes(st.flags.data(), flagBytes);
+
   uint16_t itemCnt = r.u16();
+  if (r.err || itemCnt != book->itemCount || !r.checkCount(itemCnt, 2u, book->itemCount)) {
+    return failRd(HwStatus::ErrSaveCorrupt);
+  }
   st.items.resize(itemCnt);
   for (uint16_t i = 0; i < itemCnt; ++i) st.items[i] = r.u16();
+
   uint16_t onceCnt = r.u16();
+  if (r.err || onceCnt != book->onceBankCount || !r.checkCount(onceCnt, 2u, book->onceBankCount)) {
+    return failRd(HwStatus::ErrSaveCorrupt);
+  }
   st.once.resize(onceCnt);
   for (uint16_t b = 0; b < onceCnt; ++b) {
+    uint32_t expectedBlen = (book->onceBankLengths[b] + 7u) / 8u;
     uint16_t blen = r.u16();
+    if (r.err || blen != expectedBlen || !r.checkCount(blen, 1u, expectedBlen)) {
+      return failRd(HwStatus::ErrSaveCorrupt);
+    }
     st.once[b].resize(blen);
     if (blen) r.copyBytes(st.once[b].data(), blen);
   }
 
   uint8_t cMode = r.u8();
+  if (r.err || (cMode != 0u && cMode != 1u)) return failRd(HwStatus::ErrSaveCorrupt);
   st.counters = book->defaults;
   if (cMode == 1) {
     uint16_t dCnt = r.u16();
+    if (!r.checkCount(dCnt, 6u, book->persistentCount)) return failRd(HwStatus::ErrSaveCorrupt);
     for (uint16_t i = 0; i < dCnt; ++i) {
       uint16_t id = r.u16();
       int32_t val = r.i32();
-      if (id < st.counters.size()) st.counters[id] = val;
+      if (r.err || id >= st.counters.size()) return failRd(HwStatus::ErrSaveCorrupt);
+      st.counters[id] = val;
     }
   } else {
     uint32_t cCnt = r.u32();
-    if (cCnt != book->persistentCount) return failRd(HwStatus::ErrSaveCorrupt);
+    if (r.err || cCnt != book->persistentCount || !r.checkCount(cCnt, 4u, book->persistentCount)) {
+      return failRd(HwStatus::ErrSaveCorrupt);
+    }
     for (uint32_t i = 0; i < cCnt; ++i) st.counters[i] = r.i32();
   }
 
   if (book->hasIdentitySeed) {
-    if (st.counters[book->identitySeedLow] != int32_t(st.identitySeed & 0xffffu) ||
+    if (book->identitySeedLow >= st.counters.size() || book->identitySeedHigh >= st.counters.size() ||
+        st.counters[book->identitySeedLow] != int32_t(st.identitySeed & 0xffffu) ||
         st.counters[book->identitySeedHigh] != int32_t((st.identitySeed >> 16) & 0xffffu)) {
       return failRd(HwStatus::ErrSaveCorrupt);
     }
   }
 
   uint16_t retCnt = r.u16();
+  if (!r.checkCount(retCnt, 8u, 1024u)) return failRd(HwStatus::ErrSaveCorrupt);
   st.returns.resize(retCnt);
   for (uint16_t i = 0; i < retCnt; ++i) st.returns[i] = detail::readTargetFixed(r);
+
   uint16_t dlCnt = r.u16();
+  if (!r.checkCount(dlCnt, 2u, book->deadlines.size())) return failRd(HwStatus::ErrSaveCorrupt);
   st.deadlines.resize(dlCnt);
-  for (uint16_t i = 0; i < dlCnt; ++i) st.deadlines[i] = r.u16();
-  st.hasPending = r.u8() != 0;
-  if (st.hasPending) { st.pendingTarget = detail::readTargetFixed(r); st.pendingFromRev = r.u32(); }
+  for (uint16_t i = 0; i < dlCnt; ++i) {
+    uint16_t did = r.u16();
+    if (r.err || did >= book->deadlines.size()) return failRd(HwStatus::ErrSaveCorrupt);
+    st.deadlines[i] = did;
+  }
+
+  uint8_t hasPendingByte = r.u8();
+  if (r.err || hasPendingByte > 1u) return failRd(HwStatus::ErrSaveCorrupt);
+  st.hasPending = hasPendingByte != 0;
+  if (st.hasPending) {
+    if (!r.checkCount(1u, 12u, 1u)) return failRd(HwStatus::ErrSaveCorrupt);
+    st.pendingTarget = detail::readTargetFixed(r);
+    st.pendingFromRev = r.u32();
+  }
 
   uint32_t histCnt = r.u32();
   st.cursorIndex = r.u32();
   st.furthestIndex = r.u32();
   st.turnBackFloor = r.u32();
+  if (!r.checkCount(histCnt, 25u, 65536u)) return failRd(HwStatus::ErrSaveCorrupt);
+  if (histCnt == 0) {
+    if (st.cursorIndex != 0 || st.furthestIndex != 0 || st.turnBackFloor != 0) {
+      return failRd(HwStatus::ErrSaveCorrupt);
+    }
+  } else {
+    if (st.cursorIndex >= histCnt || st.furthestIndex >= histCnt || st.turnBackFloor > st.furthestIndex) {
+      return failRd(HwStatus::ErrSaveCorrupt);
+    }
+  }
   st.history.resize(histCnt);
   for (uint32_t i = 0; i < histCnt && !r.err; ++i) {
     auto& h = st.history[i];
@@ -2798,6 +2855,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint16_t tbCnt = r.u16();
+  if (!r.checkCount(tbCnt, 43u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
   st.turnBackCache.resize(tbCnt);
   for (uint16_t i = 0; i < tbCnt && !r.err; ++i) {
     auto& p = st.turnBackCache[i];
@@ -2815,27 +2873,41 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
     p.band = r.str16();
     p.title = r.str16();
     p.prose = r.str32();
+    if (r.err) return failRd(HwStatus::ErrSaveCorrupt);
+
     uint16_t spCnt = r.u16();
+    if (!r.checkCount(spCnt, 4u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
     p.spanTexts.resize(spCnt);
-    for (uint16_t k = 0; k < spCnt; ++k) p.spanTexts[k] = r.str32();
+    for (uint16_t k = 0; k < spCnt && !r.err; ++k) p.spanTexts[k] = r.str32();
+
     uint16_t cCnt = r.u16();
+    if (!r.checkCount(cCnt, 2u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
     p.cast.resize(cCnt);
-    for (uint16_t k = 0; k < cCnt; ++k) p.cast[k] = r.str16();
+    for (uint16_t k = 0; k < cCnt && !r.err; ++k) p.cast[k] = r.str16();
+
     uint16_t chCnt = r.u16();
+    if (!r.checkCount(chCnt, 17u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
     p.choices.resize(chCnt);
-    for (uint16_t k = 0; k < chCnt; ++k) {
+    for (uint16_t k = 0; k < chCnt && !r.err; ++k) {
       auto& ch = p.choices[k];
       ch.id = r.u32();
       ch.label = r.str16();
-      ch.available = r.u8() != 0;
+      uint8_t av = r.u8();
+      if (r.err || av > 1u) return failRd(HwStatus::ErrSaveCorrupt);
+      ch.available = av != 0;
       ch.target = detail::readTargetFixed(r);
       uint16_t eCnt = r.u16();
+      if (!r.checkCount(eCnt, 4u, 4096u)) return failRd(HwStatus::ErrSaveCorrupt);
       ch.effects.resize(eCnt);
-      for (uint16_t e = 0; e < eCnt; ++e) ch.effects[e] = r.i32();
+      for (uint16_t e = 0; e < eCnt && !r.err; ++e) ch.effects[e] = r.i32();
     }
   }
 
   uint16_t jCnt = r.u16();
+  const size_t maxJournal = book->journals.size() + 64u;
+  if (!r.checkCount(jCnt, 8u, maxJournal > 4096u ? 4096u : maxJournal)) {
+    return failRd(HwStatus::ErrSaveCorrupt);
+  }
   st.journal.resize(jCnt);
   for (uint16_t i = 0; i < jCnt && !r.err; ++i) {
     st.journal[i].keyId = r.u16();
@@ -2845,6 +2917,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint16_t snCnt = r.u16();
+  if (!r.checkCount(snCnt, 78u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
   st.snapshots.resize(snCnt);
   for (uint16_t i = 0; i < snCnt && !r.err; ++i) {
     auto& s = st.snapshots[i];
@@ -2858,6 +2931,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint32_t logCnt = r.u32();
+  if (!r.checkCount(logCnt, 9u, 131072u)) return failRd(HwStatus::ErrSaveCorrupt);
   st.log.resize(logCnt);
   for (uint32_t i = 0; i < logCnt && !r.err; ++i) {
     st.log[i].kind = r.u8();
@@ -2865,7 +2939,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
     st.log[i].id = r.u32();
   }
 
-  if (r.err) return failRd(HwStatus::ErrSaveCorrupt);
+  if (r.err || r.pos != len) return failRd(HwStatus::ErrSaveCorrupt);
   rd->sc.rbFlags = st.flags;
   rd->sc.rbCounters = st.counters;
   rd->sc.rbItems = st.items;
@@ -3018,6 +3092,10 @@ HwStatus saveJson(const Reading* reading, char* dst, size_t cap, size_t* outWrit
 
 HwStatus restoreJson(Book* book, const char* jsonUtf8, size_t len, Reading** outReading) {
   if (!book || !jsonUtf8 || !outReading) return HwStatus::ErrSaveFormat;
+  *outReading = nullptr;
+  static constexpr size_t MAX_JSON_LEN = 16u * 1024u * 1024u;
+  static constexpr size_t MAX_HEX_LEN  = 8u * 1024u * 1024u;
+  if (len == 0 || len > MAX_JSON_LEN) return HwStatus::ErrSaveFormat;
   detail::HeapScope scope(&book->heap);
   const char* key = "\"hws2Hex\":\"";
   const size_t keyLen = 11;
@@ -3032,8 +3110,10 @@ HwStatus restoreJson(Book* book, const char* jsonUtf8, size_t len, Reading** out
   size_t end = pos;
   while (end < len && jsonUtf8[end] != '"') ++end;
   if (end >= len) return HwStatus::ErrSaveFormat;
+  size_t hexLen = end - pos;
+  if (hexLen < 112u || hexLen > MAX_HEX_LEN) return HwStatus::ErrSaveCorrupt;
   HwVec<uint8_t> bin;
-  if (!fromHex(jsonUtf8 + pos, end - pos, bin)) return HwStatus::ErrSaveCorrupt;
+  if (!fromHex(jsonUtf8 + pos, hexLen, bin)) return HwStatus::ErrSaveCorrupt;
   return restoreBinary(book, bin.data(), bin.size(), outReading);
 }
 

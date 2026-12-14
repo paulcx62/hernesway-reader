@@ -366,6 +366,7 @@ HwStatus Book::loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst) {
 
   detail::BinReader ir{idxRaw.data(), idxRaw.size(), 0, false};
   uint32_t nNodes = ir.u32();
+  if (!ir.checkCount(nNodes, 6u, 1048576u)) return HwStatus::ErrCorruptHeader;
   dst.nodeToBlock.resize(nNodes);
   for (uint32_t i = 0; i < nNodes && !ir.err; ++i) {
     dst.nodeToBlock[i].first = ir.u32();
@@ -373,6 +374,7 @@ HwStatus Book::loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst) {
   }
   for (int r = 0; r < 7; ++r) {
     uint16_t cnt = ir.u16();
+    if (!ir.checkCount(cnt, 10u, 65535u)) return HwStatus::ErrCorruptHeader;
     dst.ranges[r].resize(cnt);
     for (uint16_t i = 0; i < cnt && !ir.err; ++i) {
       dst.ranges[r][i].firstId = ir.u32();
@@ -383,6 +385,7 @@ HwStatus Book::loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst) {
 
   // (1) M1 observations (pre-compiled sourceId sets — zero regex!)
   uint16_t m1Count = ir.u16();
+  if (!ir.checkCount(m1Count, 10u, 65535u)) return HwStatus::ErrCorruptHeader;
   dst.m1Obs.resize(m1Count);
   for (uint16_t i = 0; i < m1Count && !ir.err; ++i) {
     auto& o = dst.m1Obs[i];
@@ -544,8 +547,12 @@ HwStatus Book::preloadSegment(uint16_t segId) {
   detail::HeapScope scope(&heap);
   preloadedSeg.reset();
   hasPreloadedSeg = false;
-  // Evict older cached blocks to make headroom for the preloaded segment index (without clearing decodedNode!)
-  evictIfNeeded(config.blockCacheBytes);
+  // Evict only enough older cached blocks to make headroom for the preloaded segment index
+  // (without wiping the entire block cache to 0 or clearing decodedNode).
+  const auto* dir = findSegDir(segId);
+  uint32_t needBytes = dir ? (dir->indexRawLen * 2u) : config.blockCacheBytes;
+  if (needBytes > config.blockCacheBytes) needBytes = config.blockCacheBytes;
+  evictIfNeeded(needBytes);
   HwStatus st = loadSegmentIndexInto(segId, preloadedSeg);
   if (st != HwStatus::Ok) return st;
   hasPreloadedSeg = true;
@@ -678,6 +685,10 @@ HwStatus Book::loadBlock(uint16_t segId, uint16_t blockId, const detail::CachedB
 
   detail::BinReader r{rawPtr, bdir.rawLen, 0, false};
   uint16_t count = r.u16();
+  if (!r.checkCount(count, 1u, 65535u)) {
+    detail::hwDelete(&heap, cb);
+    return HwStatus::ErrCorruptHeader;
+  }
   switch (cb->kind) {
     case detail::BlockKind::Node: {
       cb->progIds.reserve(count);
@@ -1126,6 +1137,7 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
   book->residentRawBytes = residentRawLen;
 
   uint16_t segCount = mr.u16();
+  if (!mr.checkCount(segCount, 64u, 256u)) return failBook(HwStatus::ErrCorruptHeader);
   book->segments.resize(segCount);
   for (uint16_t i = 0; i < segCount && !mr.err; ++i) {
     auto& s = book->segments[i];
@@ -1141,6 +1153,7 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
   }
 
   uint16_t hoCount = mr.u16();
+  if (!mr.checkCount(hoCount, 16u, 4096u)) return failBook(HwStatus::ErrCorruptHeader);
   book->handoffs.resize(hoCount);
   for (uint16_t i = 0; i < hoCount && !mr.err; ++i) {
     auto& h = book->handoffs[i];
@@ -1154,6 +1167,7 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
   }
 
   uint16_t appCount = mr.u16();
+  if (!mr.checkCount(appCount, 8u, 4096u)) return failBook(HwStatus::ErrCorruptHeader);
   book->approaches.resize(appCount);
   for (uint16_t i = 0; i < appCount && !mr.err; ++i) {
     book->approaches[i].nodeId = mr.u32();

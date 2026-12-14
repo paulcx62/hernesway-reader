@@ -393,9 +393,11 @@ ON AN "AS IS" BASIS, AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO
 PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 
 ========================================================================
-TweetNaCl (Ed25519 field arithmetic in lib/HerneswayCore/src/crypto.cpp)
+TweetNaCl 20131229 (Ed25519 verify in lib/HerneswayCore/src/crypto.cpp)
 Source: https://tweetnacl.cr.yp.to/
 ========================================================================
 
-TweetNaCl is public domain. Hernesway Core's Ed25519 verification follows its
-gf[16] field arithmetic.
+TweetNaCl is public domain. Hernesway Core's Ed25519 verification is derived
+from it: a verify-only C++17 port that keeps its gf[16] field arithmetic and
+extended Edwards point arithmetic, with caller-owned scratch buffers. See
+lib/HerneswayCore/PROVENANCE.md.

@@ -1,7 +1,7 @@
 {
   "name": "HerneswayCore",
-  "version": "0.4.0",
-  "description": "Hernesway Core v0: portable C++17 player for HWB2 interactive books (S3.9, bundle 6).",
+  "version": "0.5.0",
+  "description": "Hernesway Core v0: portable C++17 player for HWB2 interactive books (S3.10, bundle 7).",
   "license": "MIT",
   "build": {
     "flags": ["-O2", "-Iinclude", "-Isrc"],

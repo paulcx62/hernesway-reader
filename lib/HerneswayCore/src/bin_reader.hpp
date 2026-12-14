@@ -53,8 +53,18 @@ struct BinReader {
   size_t         pos  = 0;
   bool           err  = false;
 
-  bool need(size_t n) {
-    if (pos + n > len) { err = true; return false; }
+  size_t rem() const noexcept {
+    return pos <= len ? (len - pos) : 0;
+  }
+
+  bool need(size_t n) noexcept {
+    if (n > rem()) { err = true; return false; }
+    return true;
+  }
+
+  bool checkCount(size_t count, size_t minElemBytes, size_t maxAllowed = SIZE_MAX) noexcept {
+    if (err || count > maxAllowed) { err = true; return false; }
+    if (minElemBytes > 0 && count > rem() / minElemBytes) { err = true; return false; }
     return true;
   }
 
@@ -399,10 +409,12 @@ inline Choice readChoice(BinReader& r) {
     c.m4.unseenScopeId = (u == 0) ? NO_ID_U16 : uint16_t(u - 1);
   }
   uint32_t lLen = r.varu();
+  if (!r.checkCount(lLen, 1u, 4096u)) return c;
   c.label.reserve(lLen);
   for (uint32_t i = 0; i < lLen && !r.err; ++i) c.label.push_back(r.varu());
   if ((opt & 32u) != 0) {
     uint32_t eLen = r.varu();
+    if (!r.checkCount(eLen, 1u, 65536u)) return c;
     c.effects.reserve(eLen);
     for (uint32_t i = 0; i < eLen && !r.err; ++i) c.effects.push_back(r.vars());
   }
@@ -415,6 +427,7 @@ inline Selector readSelector(BinReader& r) {
   s.preferUnseenFirst = r.u8() != 0;
   if (s.preferUnseenFirst) s.unseenStartIdx = uint16_t(r.varu());
   uint32_t n = r.varu();
+  if (!r.checkCount(n, 2u, 16384u)) return s;
   s.rules.reserve(n);
   for (uint32_t i = 0; i < n && !r.err; ++i) {
     SelectorRule rule;
@@ -470,14 +483,17 @@ inline NodeRecord readNodeRecord(BinReader& r) {
   }
 
   uint32_t entLen = r.varu();
+  if (!r.checkCount(entLen, 1u, 65536u)) return n;
   n.entry.reserve(entLen);
   for (uint32_t i = 0; i < entLen && !r.err; ++i) n.entry.push_back(r.vars());
 
   uint32_t presLen = r.varu();
+  if (!r.checkCount(presLen, 1u, 65536u)) return n;
   n.presentation.reserve(presLen);
   for (uint32_t i = 0; i < presLen && !r.err; ++i) n.presentation.push_back(r.varu());
 
   uint32_t castLen = r.varu();
+  if (!r.checkCount(castLen, 2u, 4096u)) return n;
   n.cast.reserve(castLen);
   for (uint32_t i = 0; i < castLen && !r.err; ++i) {
     CastMember cm;
@@ -488,6 +504,7 @@ inline NodeRecord readNodeRecord(BinReader& r) {
   }
 
   uint32_t m5Len = r.varu();
+  if (!r.checkCount(m5Len, 4u, 4096u)) return n;
   n.m5.reserve(m5Len);
   for (uint32_t i = 0; i < m5Len && !r.err; ++i) {
     M5Binding b;
@@ -499,10 +516,12 @@ inline NodeRecord readNodeRecord(BinReader& r) {
   }
 
   uint32_t chLen = r.varu();
+  if (!r.checkCount(chLen, 3u, 4096u)) return n;
   n.choices.reserve(chLen);
   for (uint32_t i = 0; i < chLen && !r.err; ++i) n.choices.push_back(readChoice(r));
 
   uint32_t spLen = r.varu();
+  if (!r.checkCount(spLen, 2u, 4096u)) return n;
   n.privateSpans.reserve(spLen);
   for (uint32_t i = 0; i < spLen && !r.err; ++i) {
     uint32_t spId = r.varu();
@@ -510,6 +529,7 @@ inline NodeRecord readNodeRecord(BinReader& r) {
   }
 
   uint32_t peLen = r.varu();
+  if (!r.checkCount(peLen, 2u, 4096u)) return n;
   n.privateEffects.reserve(peLen);
   for (uint32_t i = 0; i < peLen && !r.err; ++i) {
     uint32_t eid = r.varu();
@@ -517,6 +537,7 @@ inline NodeRecord readNodeRecord(BinReader& r) {
   }
 
   uint32_t ppLen = r.varu();
+  if (!r.checkCount(ppLen, 2u, 4096u)) return n;
   n.privateProgs.reserve(ppLen);
   for (uint32_t i = 0; i < ppLen && !r.err; ++i) {
     uint32_t pid = r.varu();
