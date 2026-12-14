@@ -15,6 +15,6 @@ All files under `core/` are licensed under the MIT licence unless noted below. N
 ## All Other Files Under `core/`
 
 - `core/include/hernesway/core.h` — original (MIT)
-- `core/src/hw_alloc.hpp`, `core/src/bin_reader.hpp`, `core/src/book.hpp`, `core/src/book.cpp`, `core/src/player.cpp` — original (MIT)
+- `core/src/crypto.hpp`, `core/src/hw_alloc.hpp`, `core/src/bin_reader.hpp`, `core/src/book.hpp`, `core/src/book.cpp`, `core/src/player.cpp` — original (MIT)
 - `core/wasm/wasm_bridge.cpp` — original (MIT)
 - `core/tests/test_core.cpp`, `core/tools/*`, `core/Makefile` — original (MIT)

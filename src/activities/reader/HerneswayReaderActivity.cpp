@@ -35,8 +35,6 @@ constexpr const char* READINGS_DIR = "/hernesway/readings";
 constexpr const char* ALWAYS_RECAP_PATH = "/hernesway/always-recap";
 // The recap's journal summary is at most this many lines.
 constexpr int RECAP_LINES = 3;
-// Menu rows in order; highlights name the row, not a number.
-enum MenuRow : uint8_t { MENU_CONTINUE, MENU_JOURNAL, MENU_READINGS, MENU_SETTINGS, MENU_LIBRARY };
 
 // True for the first opening of a reading after a power-on when the clock can't
 // be trusted (no RTC), so the time away is unknown. Read lazily, after the IDF
@@ -57,6 +55,14 @@ constexpr uint32_t TURN_CUE_AFTER_MS = 700;
 // While a book is open, heap allocations above this size go to PSRAM, keeping
 // internal RAM for the display, SD and USB drivers.
 constexpr size_t EXTMEM_THRESHOLD_OPEN = 64;
+// A save larger than this is not read: a whole reading's save is under 100 KB.
+constexpr size_t MAX_SAVE_BYTES = 1024u * 1024u;
+// Core's answers that mean the save itself is damaged or not for this book. Only
+// these set a save aside; a read error or lack of memory leaves it in place.
+bool saveIsUnusable(const HwStatus st) {
+  return st == HwStatus::ErrSaveCorrupt || st == HwStatus::ErrSaveFormat || st == HwStatus::ErrUnsupportedVersion ||
+         st == HwStatus::ErrSaveDigestMismatch;
+}
 #ifdef CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL
 constexpr size_t EXTMEM_THRESHOLD_DEFAULT = CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL;
 #else
@@ -96,70 +102,33 @@ void headerLines(const HwPageHeader& h, std::string& first, std::string& second)
   if (!weather.empty()) second += " \xC2\xB7 " + weather;
 }
 
-// Splits text on blank lines into paragraphs.
-std::vector<std::string> splitParagraphs(const std::string& text) {
-  std::vector<std::string> out;
-  size_t start = 0;
-  while (start <= text.size()) {
-    size_t end = text.find("\n\n", start);
-    if (end == std::string::npos) end = text.size();
-    std::string para = text.substr(start, end - start);
-    for (auto& c : para) {
-      if (c == '\n') c = ' ';
-    }
-    if (!para.empty()) out.push_back(std::move(para));
-    start = end + 2;
-  }
-  return out;
-}
-
 struct Token {
   std::string text;
   EpdFontFamily::Style style;
+  // Where the word sits in the page prose (story pages only), as hwreadings::TextWord.
+  uint32_t rawStart = 0;
+  uint32_t rawEnd = 0;
+  uint32_t erased[2] = {0, 0};
+  int erasedCount = 0;
+  // A first-time lexicon word: the term and the underlined part of `text`.
+  int16_t lexTerm = -1;
+  uint16_t lexStart = 0;
+  uint16_t lexLen = 0;
 };
 
-bool isWordChar(unsigned char c) { return std::isalnum(c) || c >= 0x80; }
-
-// Splits a paragraph into words; *text* marks italic runs. A star may sit
-// behind opening punctuation ("*Next) or before closing punctuation (*good*,).
-std::vector<Token> tokenize(const std::string& para, EpdFontFamily::Style base) {
+// The words of a paragraph in the reader's styles: *text* runs are italic, everything else `base`.
+std::vector<Token> tokenize(const std::string& para, EpdFontFamily::Style base, uint32_t paraStart = 0) {
   std::vector<Token> out;
-  bool italic = false;
-  size_t i = 0;
-  while (i < para.size()) {
-    while (i < para.size() && para[i] == ' ') i++;
-    size_t j = i;
-    while (j < para.size() && para[j] != ' ') j++;
-    if (j > i) {
-      std::string w = para.substr(i, j - i);
-      size_t firstWord = 0;
-      while (firstWord < w.size() && !isWordChar(w[firstWord])) firstWord++;
-      size_t lastWord = w.size();
-      while (lastWord > 0 && !isWordChar(w[lastWord - 1])) lastWord--;
-      bool startsItalic = false;
-      bool endsItalic = false;
-      if (firstWord < w.size()) {
-        const size_t open = w.find('*');
-        if (open != std::string::npos && open < firstWord) {
-          startsItalic = true;
-          w.erase(open, 1);
-          if (lastWord > open) lastWord--;
-        }
-        const size_t close = w.rfind('*');
-        if (close != std::string::npos && close >= lastWord) {
-          endsItalic = true;
-          w.erase(close, 1);
-        }
-      } else {
-        // Punctuation only, e.g. a lone dash; drop stray stars.
-        w.erase(std::remove(w.begin(), w.end(), '*'), w.end());
-      }
-      if (startsItalic) italic = true;
-      const auto style = italic ? EpdFontFamily::ITALIC : base;
-      if (!w.empty()) out.push_back({std::move(w), style});
-      if (endsItalic) italic = false;
-    }
-    i = j;
+  for (auto& w : hwreadings::splitWords(para, paraStart)) {
+    Token t;
+    t.text = std::move(w.text);
+    t.style = w.italic ? EpdFontFamily::ITALIC : base;
+    t.rawStart = w.rawStart;
+    t.rawEnd = w.rawEnd;
+    t.erased[0] = w.erased[0];
+    t.erased[1] = w.erased[1];
+    t.erasedCount = w.erasedCount;
+    out.push_back(std::move(t));
   }
   return out;
 }
@@ -440,25 +409,42 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
   saveProgress();
   closeCurrentReading();
   restoreFailed = false;
+  restoreMayRetry = false;
   const std::string path = savePath(number);
   recoverBackup(path);
   HalFile f;
   const bool hadSave = Storage.exists(path.c_str());
   if (hadSave && Storage.openFileForRead(TAG, path, f)) {
     const size_t len = f.fileSize();
-    auto* buf = static_cast<uint8_t*>(heap_caps_malloc(len ? len : 1, MALLOC_CAP_SPIRAM));
-    size_t got = 0;
-    if (buf) {
-      while (got < len) {
-        const int n = f.read(buf + got, len - got);
-        if (n <= 0) break;
-        got += static_cast<size_t>(n);
+    HwStatus st = HwStatus::ErrSaveCorrupt;  // an oversized save is not a save this reader wrote
+    uint8_t* buf = nullptr;
+    if (len > MAX_SAVE_BYTES) {
+      LOG_ERR(TAG, "Reading %u: save is %u B, over the %u B limit", unsigned(number), unsigned(len),
+              unsigned(MAX_SAVE_BYTES));
+    } else {
+      st = HwStatus::ErrIo;
+      buf = static_cast<uint8_t*>(heap_caps_malloc(len ? len : 1, MALLOC_CAP_SPIRAM));
+      size_t got = 0;
+      if (buf) {
+        while (got < len) {
+          const int n = f.read(buf + got, len - got);
+          if (n <= 0) break;
+          got += static_cast<size_t>(n);
+        }
       }
+      if (!buf) st = HwStatus::ErrOutOfMemory;
+      if (buf && got == len) onCore([&] { st = restoreBinary(book, buf, len, &reading); });
     }
     f.close();
-    HwStatus st = HwStatus::ErrIo;
-    if (buf && got == len) onCore([&] { st = restoreBinary(book, buf, len, &reading); });
     heap_caps_free(buf);
+    if (st != HwStatus::Ok && !saveIsUnusable(st)) {
+      // Not the save's fault (a card read or memory): keep it where it is and say so.
+      reading = nullptr;
+      restoreFailed = true;
+      LOG_ERR(TAG, "Reading %u could not be read now (%d); save left in place", unsigned(number), int(st));
+      restoreMayRetry = true;
+      return false;
+    }
     if (st != HwStatus::Ok) {
       reading = nullptr;
       restoreFailed = true;
@@ -481,6 +467,7 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
   } else if (hadSave) {
     LOG_ERR(TAG, "Reading %u: save could not be opened", unsigned(number));
     restoreFailed = true;
+    restoreMayRetry = true;
     return false;
   }
 
@@ -567,6 +554,11 @@ void HerneswayReaderActivity::saveProgress() {
     LOG_ERR(TAG, "Could not size the save");
     return;
   }
+  // Never write a save the reader would refuse to open; the last good save stays.
+  if (need > MAX_SAVE_BYTES) {
+    LOG_ERR(TAG, "Save of %u B is over the %u B limit; previous save kept", unsigned(need), unsigned(MAX_SAVE_BYTES));
+    return;
+  }
   auto* buf = static_cast<uint8_t*>(heap_caps_malloc(need, MALLOC_CAP_SPIRAM));
   if (!buf) {
     LOG_ERR(TAG, "No memory for the save (%u B)", unsigned(need));
@@ -620,7 +612,7 @@ bool HerneswayReaderActivity::loadBook() {
     ok = openReading(readings.entries.front().number);
     if (!ok && restoreFailed) {
       // The book stays open so the reader can begin again.
-      showUnopenable("This reading can\xE2\x80\x99t be opened. Its save has been kept on the card.");
+      showUnopenable(restoreMessage());
       return true;
     }
   } else {
@@ -693,6 +685,7 @@ bool HerneswayReaderActivity::realChoiceHere() const {
 
 void HerneswayReaderActivity::layoutPage(const HwPageView& p) {
   screens.clear();
+  lexiconCard = -1;
   const int fontId = SETTINGS.getReaderFontId();
 
   std::string head1, head2;
@@ -753,7 +746,16 @@ void HerneswayReaderActivity::layoutPage(const HwPageView& p) {
       int x = x0 + indent;
       for (size_t k = i; k < j; k++) {
         auto& target = allowBreak ? screen.words : sink;
-        target.push_back({static_cast<int16_t>(x), static_cast<int16_t>(yRef), tokens[k].style, tokens[k].text});
+        const Token& t = tokens[k];
+        Word word{static_cast<int16_t>(x), static_cast<int16_t>(yRef), t.style, t.text};
+        if (t.lexTerm >= 0) {
+          word.lexTerm = t.lexTerm;
+          word.underlineX = static_cast<int16_t>(
+              t.lexStart == 0 ? 0 : renderer.getTextAdvanceX(fontId, t.text.substr(0, t.lexStart).c_str(), t.style));
+          word.underlineWidth = static_cast<int16_t>(
+              renderer.getTextAdvanceX(fontId, t.text.substr(t.lexStart, t.lexLen).c_str(), t.style));
+        }
+        target.push_back(std::move(word));
         const int idx = static_cast<int>(k - i);
         x += widths[idx] + space;
         if (extra > 0) x += extra / gaps + (idx < extra % gaps ? 1 : 0);
@@ -770,9 +772,24 @@ void HerneswayReaderActivity::layoutPage(const HwPageView& p) {
   screen.ruleY = static_cast<int16_t>(y + lineHeight / 4);
   y += lineHeight / 2;
 
-  // Body.
-  for (const auto& para : splitParagraphs(prose)) {
-    layoutTokens(tokenize(para, EpdFontFamily::REGULAR), screen.words, 0, true, y, true);
+  // Body. Lexicon words met here for the first time are underlined (Core marks them).
+  for (const auto& para : hwreadings::splitParagraphs(prose)) {
+    auto tokens = tokenize(para.second, EpdFontFamily::REGULAR, para.first);
+    for (uint32_t m = 0; m < p.lexiconMarkCount; m++) {
+      const HwLexiconMark& mark = p.lexiconMarks[m];
+      if (!mark.firstExposure) continue;
+      for (auto& t : tokens) {
+        size_t shownStart = 0;
+        size_t shownLen = 0;
+        if (hwreadings::markInWord(t.rawStart, t.rawEnd, t.erased, t.erasedCount, mark.startByte, mark.byteLen,
+                                   shownStart, shownLen)) {
+          t.lexTerm = static_cast<int16_t>(mark.lexiconId);
+          t.lexStart = static_cast<uint16_t>(shownStart);
+          t.lexLen = static_cast<uint16_t>(shownLen);
+        }
+      }
+    }
+    layoutTokens(tokens, screen.words, 0, true, y, true);
     y += paraGap;
   }
 
@@ -849,6 +866,7 @@ void HerneswayReaderActivity::showHost(const HostScreen screen) {
   }
   host = screen;
   hostLaidOut = false;
+  lexiconCard = -1;
   highlight = -1;
   screenIndex = 0;
   fullRefreshNext = true;
@@ -914,9 +932,7 @@ void HerneswayReaderActivity::toggleMenu() {
 
 // A Bluetooth remote acts as the buttons over host screens and while the input
 // guard holds, so the guard and the menu rows see its presses.
-bool HerneswayReaderActivity::inputOverPage() const {
-  return inputGuard || (isOverlay(host) && host != HostScreen::Journal);
-}
+bool HerneswayReaderActivity::inputOverPage() const { return inputGuard || (isOverlay(host) && !isPaged(host)); }
 
 void HerneswayReaderActivity::openTextSettings() {
   startActivityForResult(std::make_unique<TextSettingsActivity>(renderer, mappedInput, &sdFontSystem.registry(),
@@ -928,7 +944,7 @@ void HerneswayReaderActivity::openTextSettings() {
                            applyInitialOrientation();
                            laidOutPending = true;
                            showHost(HostScreen::Menu);
-                           highlight = MENU_SETTINGS;
+                           highlight = menuIndex(ROW_SETTINGS);
                            requestUpdate();
                          });
 }
@@ -998,13 +1014,23 @@ int HerneswayReaderActivity::hostRowCount() const {
   return static_cast<int>(screens.back().choiceRows.size());
 }
 
-// Hernesway host strings (here, in the Journal, the turning cue and HerneswaySleepScreen)
-// are English and not in the i18n tables: the book is English, and fork-only keys
-// would conflict with every upstream sync.
+// Hernesway host strings (here, in the Journal, Pack and Lexicon, the definition card,
+// the can't-open messages, the turning cue and HerneswaySleepScreen) are English and
+// not in the i18n tables: the book is English, and fork-only keys would conflict with
+// every upstream sync.
 void HerneswayReaderActivity::layoutHost() {
-  if (host == HostScreen::Journal) {
-    layoutJournal();
-    return;
+  switch (host) {
+    case HostScreen::Journal:
+      layoutJournal();
+      return;
+    case HostScreen::Pack:
+      layoutPack();
+      return;
+    case HostScreen::Lexicon:
+      layoutLexicon();
+      return;
+    default:
+      break;
   }
   screens.clear();
   const int fontId = SETTINGS.getReaderFontId();
@@ -1031,11 +1057,35 @@ void HerneswayReaderActivity::layoutHost() {
         std::string second;
         if (page(p)) headerLines(p.header, bodyLead, second);
       }
-      rows.push_back({"Continue reading", rowCode(ROW_CONTINUE)});
-      rows.push_back({"Journal", rowCode(ROW_JOURNAL)});
-      rows.push_back({"Readings", rowCode(ROW_READINGS)});
-      rows.push_back({"Settings", rowCode(ROW_SETTINGS)});
-      rows.push_back({"Library", rowCode(ROW_HOME)});
+      for (const RowAction action : menuRows()) {
+        const char* label = "";
+        switch (action) {
+          case ROW_HOME:
+            label = "Library";
+            break;
+          case ROW_CONTINUE:
+            label = "Continue reading";
+            break;
+          case ROW_JOURNAL:
+            label = "Journal";
+            break;
+          case ROW_PACK:
+            label = "Pack";
+            break;
+          case ROW_LEXICON:
+            label = "Lexicon";
+            break;
+          case ROW_READINGS:
+            label = "Readings";
+            break;
+          case ROW_SETTINGS:
+            label = "Settings";
+            break;
+          default:
+            break;
+        }
+        rows.push_back({label, rowCode(action)});
+      }
       break;
     }
     case HostScreen::Recap: {
@@ -1062,6 +1112,8 @@ void HerneswayReaderActivity::layoutHost() {
       rows.push_back({"Back to Library", rowCode(ROW_HOME)});
       break;
     case HostScreen::Journal:
+    case HostScreen::Pack:
+    case HostScreen::Lexicon:
       return;
     case HostScreen::EndOfDay:
       heading = endOfDayTitle;
@@ -1163,22 +1215,40 @@ void HerneswayReaderActivity::layoutHost() {
   hostLaidOut = true;
 }
 
-// The Journal: Days newest first, each Day's entries in the order they were written.
-// Paged like a story page; the running head on later screens reads "Journal".
-void HerneswayReaderActivity::layoutJournal() {
-  screens.clear();
-  const std::vector<hwreadings::JournalLine> journal = readJournal(0);
-  // Group by Day, newest Day first.
-  std::vector<std::pair<uint16_t, std::vector<std::string>>> days;
-  for (auto it = journal.rbegin(); it != journal.rend(); ++it) {
-    if (days.empty() || days.back().first != it->day) days.push_back({it->day, {}});
-    days.back().second.insert(days.back().second.begin(), it->text);
+// The menu's rows. Pack appears once the book says the explorer has one (Day 2);
+// Lexicon once a word has been met.
+std::vector<HerneswayReaderActivity::RowAction> HerneswayReaderActivity::menuRows() const {
+  bool packShown = false;
+  uint32_t words = 0;
+  if (reading) {
+    onCore([&] {
+      HwPackView pack{};
+      packShown = packView(reading, &pack) == HwStatus::Ok && pack.available;
+      if (lexiconSeenCount(reading, &words) != HwStatus::Ok) words = 0;
+    });
   }
+  std::vector<RowAction> rows = {ROW_CONTINUE, ROW_JOURNAL};
+  if (packShown) rows.push_back(ROW_PACK);
+  if (words > 0) rows.push_back(ROW_LEXICON);
+  rows.push_back(ROW_READINGS);
+  rows.push_back(ROW_SETTINGS);
+  rows.push_back(ROW_HOME);
+  return rows;
+}
 
+int HerneswayReaderActivity::menuIndex(const RowAction action) const {
+  const auto rows = menuRows();
+  const auto it = std::find(rows.begin(), rows.end(), action);
+  return it == rows.end() ? 0 : static_cast<int>(it - rows.begin());
+}
+
+// A host screen paged like a story page; the running head on later screens is the heading.
+void HerneswayReaderActivity::layoutPaged(const char* heading, const std::vector<PagedPara>& paras) {
+  screens.clear();
   const int fontId = SETTINGS.getReaderFontId();
   if (renderer.isSdCardFont(fontId)) {
-    std::string all = "Journal Day Nothing written yet.";
-    for (const auto& j : journal) all += " " + j.text;
+    std::string all = heading;
+    for (const auto& para : paras) all += " " + para.text;
     renderer.ensureSdCardFontReady(fontId, all.c_str(), STYLE_MASK);
   }
   int top, right, bottom, left;
@@ -1191,7 +1261,7 @@ void HerneswayReaderActivity::layoutJournal() {
   const int lineHeight = renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression());
   const int smallLine = renderer.getLineHeight(SMALL_FONT_ID);
   const int space = renderer.getSpaceWidth(fontId, EpdFontFamily::REGULAR);
-  runningHead = "Journal";
+  runningHead = heading;
 
   Screen screen;
   int y = y0;
@@ -1221,22 +1291,130 @@ void HerneswayReaderActivity::layoutJournal() {
     }
   };
 
-  paragraph("Journal", EpdFontFamily::BOLD);
+  paragraph(heading, EpdFontFamily::BOLD);
   screen.ruleY = static_cast<int16_t>(y + lineHeight / 4);
   y += lineHeight / 2;
-  if (days.empty()) paragraph("Nothing written yet.", EpdFontFamily::ITALIC);
-  for (const auto& day : days) {
-    // Keep a Day's heading with its first line.
-    if (y + 2 * lineHeight > yMax) newScreen();
-    paragraph("Day " + std::to_string(day.first), EpdFontFamily::BOLD);
-    for (const auto& text : day.second) {
-      paragraph(text, EpdFontFamily::REGULAR);
-      y += lineHeight / 3;
-    }
-    y += lineHeight / 2;
+  for (const auto& para : paras) {
+    if (para.keepWithNext && y + 2 * lineHeight > yMax) newScreen();
+    paragraph(para.text, para.style);
+    y += para.gapAfter * lineHeight / 6;
   }
   screens.push_back(std::move(screen));
   hostLaidOut = true;
+}
+
+// The Journal: Days newest first, each Day's entries in the order they were written.
+void HerneswayReaderActivity::layoutJournal() {
+  const std::vector<hwreadings::JournalLine> journal = readJournal(0);
+  // Group by Day, newest Day first.
+  std::vector<std::pair<uint16_t, std::vector<std::string>>> days;
+  for (auto it = journal.rbegin(); it != journal.rend(); ++it) {
+    if (days.empty() || days.back().first != it->day) days.push_back({it->day, {}});
+    days.back().second.insert(days.back().second.begin(), it->text);
+  }
+  std::vector<PagedPara> paras;
+  if (days.empty()) paras.push_back({"Nothing written yet.", EpdFontFamily::ITALIC, 0, false});
+  for (const auto& day : days) {
+    paras.push_back({"Day " + std::to_string(day.first), EpdFontFamily::BOLD, 0, true});
+    for (size_t i = 0; i < day.second.size(); i++) {
+      paras.push_back({day.second[i], EpdFontFamily::REGULAR, i + 1 == day.second.size() ? 5 : 2, false});
+    }
+  }
+  layoutPaged("Journal", paras);
+}
+
+// Pack: what the explorer carries, in the book's words, and coin in words only.
+void HerneswayReaderActivity::layoutPack() {
+  std::vector<PagedPara> paras;
+  onCore([&] {
+    HwPackView pack{};
+    if (packView(reading, &pack) != HwStatus::Ok || !pack.available) return;
+    for (uint32_t i = 0; i < pack.itemCount; i++) {
+      HwStrView label{};
+      if (packItem(reading, i, &label) == HwStatus::Ok && label.len > 0) {
+        paras.push_back({view(label), EpdFontFamily::REGULAR, 0, false});
+      }
+    }
+    std::string coin = view(pack.coinBand);
+    if (!coin.empty()) {
+      coin[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(coin[0])));
+      if (!paras.empty()) paras.back().gapAfter = 4;
+      paras.push_back({coin + ".", EpdFontFamily::ITALIC, 0, false});
+    }
+  });
+  if (paras.empty()) paras.push_back({"Nothing carried.", EpdFontFamily::ITALIC, 0, false});
+  layoutPaged("Pack", paras);
+}
+
+// Lexicon: the words met so far, alphabetically, each with its definition.
+void HerneswayReaderActivity::layoutLexicon() {
+  std::vector<PagedPara> paras;
+  onCore([&] {
+    uint32_t n = 0;
+    if (lexiconSeenCount(reading, &n) != HwStatus::Ok) return;
+    for (uint32_t i = 0; i < n; i++) {
+      HwLexiconEntryView e{};
+      if (lexiconSeenEntry(reading, i, &e) != HwStatus::Ok) continue;
+      paras.push_back({view(e.headword), EpdFontFamily::BOLD, 0, true});
+      paras.push_back({view(e.definition), EpdFontFamily::REGULAR, 4, false});
+    }
+  });
+  if (paras.empty()) paras.push_back({"No words yet.", EpdFontFamily::ITALIC, 0, false});
+  layoutPaged("Lexicon", paras);
+}
+
+// The underlined lexicon word under a tap on the current story screen, or -1.
+int HerneswayReaderActivity::lexiconWordAt(const int x, const int y) const {
+  if (host != HostScreen::None || screens.empty() || screenIndex >= static_cast<int>(screens.size())) return -1;
+  const int lineHeight = renderer.getLineHeight(SETTINGS.getReaderFontId(), SETTINGS.getReaderLineCompression());
+  // A little slack round the word, so a fingertip need not be exact.
+  const int slack = lineHeight / 4;
+  for (const auto& w : screens[screenIndex].words) {
+    if (w.lexTerm < 0 || w.underlineWidth <= 0) continue;
+    const int wx = w.x + w.underlineX;
+    if (x >= wx - slack && x < wx + w.underlineWidth + slack && y >= w.y - slack && y < w.y + lineHeight + slack) {
+      return w.lexTerm;
+    }
+  }
+  return -1;
+}
+
+// The definition card: a framed box across the lower part of the page.
+void HerneswayReaderActivity::drawLexiconCard() const {
+  HwLexiconEntryView e{};
+  HwStatus st = HwStatus::ErrInvalidArg;
+  onCore([&] { st = lexiconEntry(book, static_cast<uint16_t>(lexiconCard), &e); });
+  if (st != HwStatus::Ok) return;
+  const std::string headword = view(e.headword);
+  const std::string definition = view(e.definition);
+  const int fontId = SETTINGS.getReaderFontId();
+  if (renderer.isSdCardFont(fontId)) {
+    renderer.ensureSdCardFontReady(fontId, (headword + " " + definition).c_str(), STYLE_MASK);
+  }
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int margin = SETTINGS.screenMargin;
+  const int x0 = left + margin;
+  const int x1 = renderer.getScreenWidth() - right - margin;
+  const int lineHeight = renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression());
+  const int pad = lineHeight / 2;
+  const int yTop = top + margin;
+  const int yBottom = renderer.getScreenHeight() - bottom - margin;
+  // As many definition lines as fit below the headword on this screen (at most 8).
+  const int fixed = pad + lineHeight + lineHeight / 3 + pad;
+  const int maxLines = std::clamp((yBottom - yTop - fixed) / std::max(lineHeight, 1), 1, 8);
+  const auto lines = renderer.wrappedText(fontId, definition.c_str(), x1 - x0 - 2 * pad, maxLines);
+  const int height = fixed + static_cast<int>(lines.size()) * lineHeight;
+  const int y = std::max(yTop, yBottom - height);
+  renderer.fillRect(x0, y, x1 - x0, height, false);
+  renderer.drawRect(x0, y, x1 - x0, height, 2, true);
+  int yy = y + pad;
+  renderer.drawText(fontId, x0 + pad, yy, headword.c_str(), true, EpdFontFamily::BOLD);
+  yy += lineHeight + lineHeight / 3;
+  for (const auto& l : lines) {
+    renderer.drawText(fontId, x0 + pad, yy, l.c_str(), true, EpdFontFamily::REGULAR);
+    yy += lineHeight;
+  }
 }
 
 void HerneswayReaderActivity::leaveEndOfDay() {
@@ -1276,7 +1454,7 @@ void HerneswayReaderActivity::hostAction(const uint32_t code) {
       }
       if (!openReading(arg)) {
         if (restoreFailed) {
-          showUnopenable("This reading can\xE2\x80\x99t be opened. Its save has been kept on the card.");
+          showUnopenable(restoreMessage());
         } else {
           showHost(HostScreen::Readings);
         }
@@ -1296,6 +1474,12 @@ void HerneswayReaderActivity::hostAction(const uint32_t code) {
       break;
     case ROW_SETTINGS:
       openTextSettings();
+      break;
+    case ROW_PACK:
+      showHost(HostScreen::Pack);
+      break;
+    case ROW_LEXICON:
+      showHost(HostScreen::Lexicon);
       break;
   }
 }
@@ -1381,6 +1565,11 @@ void HerneswayReaderActivity::takeChoice(const uint32_t choiceId) {
 
 bool HerneswayReaderActivity::pageTurn(const bool isForward) {
   RenderLock lock(*this);
+  // A page button first closes an open definition card.
+  if (lexiconCard >= 0) {
+    lexiconCard = -1;
+    return true;
+  }
   switch (host) {
     case HostScreen::None:
       break;
@@ -1413,6 +1602,8 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
       showHost(HostScreen::Readings);
       return true;
     case HostScreen::Journal:
+    case HostScreen::Pack:
+    case HostScreen::Lexicon:
       if (isForward) {
         if (screenIndex + 1 >= static_cast<int>(screens.size())) return false;
         screenIndex++;
@@ -1520,6 +1711,25 @@ bool HerneswayReaderActivity::handleFormatInput() {
   }
   if (!reading && host == HostScreen::None) return false;
 
+  // An open definition card: any tap or button, or Back, closes it; nothing else acts meanwhile.
+  // A Home key set to open the reader menu goes on to the menu, which closes the card.
+  if (lexiconCard >= 0 && mappedInput.homeButtonAction() != HomeButtonAction::ReaderMenu) {
+    using Btn = MappedInputManager::Button;
+    int tx = 0;
+    int ty = 0;
+    const auto front = ReaderUtils::getFrontPageTurnButtons(mappedInput);
+    const Btn buttons[] = {Btn::PageForward, Btn::PageBack, Btn::Confirm, front.next, front.previous};
+    bool close = backPressed() || mappedInput.wasScreenTapped(tx, ty);
+    for (const Btn b : buttons) close = close || mappedInput.wasReleased(b);
+    if (close) {
+      RenderLock lock(*this);
+      lexiconCard = -1;
+      requestUpdate();
+      return true;
+    }
+    return inputActive();
+  }
+
   // Back, or a Home key set to open the reader menu, goes one level up. With no reading open, Back leaves as usual.
   if (reading && (backPressed() || mappedInput.homeButtonAction() == HomeButtonAction::ReaderMenu)) {
     RenderLock lock(*this);
@@ -1532,10 +1742,15 @@ bool HerneswayReaderActivity::handleFormatInput() {
         showHost(HostScreen::Readings);
         break;
       case HostScreen::Journal:
+      case HostScreen::Pack:
+      case HostScreen::Lexicon:
       case HostScreen::Readings: {
-        const int from = host == HostScreen::Journal ? MENU_JOURNAL : MENU_READINGS;
+        const RowAction from = host == HostScreen::Journal   ? ROW_JOURNAL
+                               : host == HostScreen::Pack    ? ROW_PACK
+                               : host == HostScreen::Lexicon ? ROW_LEXICON
+                                                             : ROW_READINGS;
         showHost(HostScreen::Menu);
-        highlight = from;
+        highlight = menuIndex(from);
         break;
       }
       default:
@@ -1577,6 +1792,16 @@ bool HerneswayReaderActivity::handleFormatInput() {
   int tx = 0;
   int ty = 0;
   const bool tapped = mappedInput.wasScreenTapped(tx, ty);
+  // A tap on an underlined word shows its definition over the page.
+  if (tapped && host == HostScreen::None) {
+    const int term = lexiconWordAt(tx, ty);
+    if (term >= 0) {
+      RenderLock lock(*this);
+      lexiconCard = term;
+      requestUpdate();
+      return true;
+    }
+  }
   const int row = tapped ? choiceRowAt(tx, ty) : -1;
   const auto activate = [&](const uint32_t id) {
     if (host != HostScreen::None) {
@@ -1664,7 +1889,7 @@ bool HerneswayReaderActivity::handleFormatInput() {
 void HerneswayReaderActivity::renderBook() {
   const bool hostShown = host != HostScreen::None;
   HwPageView p{};
-  const bool paged = host == HostScreen::Journal;
+  const bool paged = isPaged(host);
   if (hostShown) {
     if (!hostLaidOut || screens.empty()) layoutHost();
     if (screens.empty()) return;
@@ -1709,8 +1934,17 @@ void HerneswayReaderActivity::renderBook() {
       renderer.fillRect(left + 1, y0, 3, lineHeight * 2);
     }
 
+    const int ascender = renderer.getFontAscenderSize(fontId);
     for (const auto& w : screen.words) {
       renderer.drawText(fontId, w.x, w.y, w.text.c_str(), true, w.style);
+      // A first-time lexicon word: a dotted underline (2 x 2 px dots, 2 px apart) just below the baseline.
+      if (!hostShown && w.underlineWidth > 0) {
+        const int uy = w.y + ascender + 2;
+        const int end = w.x + w.underlineX + w.underlineWidth;
+        for (int ux = w.x + w.underlineX; ux < end; ux += 4) {
+          renderer.fillRect(ux, uy, std::min(2, end - ux), 2);
+        }
+      }
     }
 
     if (!screen.choiceRows.empty()) {
@@ -1737,6 +1971,7 @@ void HerneswayReaderActivity::renderBook() {
         yy += smallLine;
       }
     }
+    if (!hostShown && lexiconCard >= 0) drawLexiconCard();
   };
   if (auto* fcm = renderer.getFontCacheManager()) {
     auto scope = fcm->createPrewarmScope();

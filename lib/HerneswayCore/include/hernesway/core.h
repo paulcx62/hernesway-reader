@@ -36,9 +36,18 @@ namespace hernesway {
  * ========================================================================= */
 
 inline constexpr uint16_t HW_CORE_VERSION_MAJOR = 0;
-inline constexpr uint16_t HW_CORE_VERSION_MINOR = 2;
+inline constexpr uint16_t HW_CORE_VERSION_MINOR = 3;
 inline constexpr uint16_t HW_CONTRACT_VERSION   = 2;
 inline constexpr uint32_t HW_TURN_BACK_CACHE_CAP = 16;
+
+/* Named Save v2 read/write structural caps (enforced symmetrically in save & restore) */
+inline constexpr uint32_t HW_SAVE_MAX_RETURNS          = 1024;   /* Also bounded by book limitReturnDepth */
+inline constexpr uint32_t HW_SAVE_MAX_HISTORY          = 65536;
+inline constexpr uint32_t HW_SAVE_MAX_LOG              = 131072;
+inline constexpr uint32_t HW_SAVE_MAX_SNAPSHOTS        = 256;
+inline constexpr uint32_t HW_SAVE_MAX_TURN_BACK_CACHE  = 256;    /* Write side enforces HW_TURN_BACK_CACHE_CAP (16) */
+inline constexpr uint32_t HW_SAVE_MAX_JOURNAL_HEADROOM = 64;     /* Max journal entries = book journals + headroom (<= 4096) */
+inline constexpr uint32_t HW_SAVE_MAX_PAGE_LEX_MARKS   = 512;
 
 enum class HwStatus : int32_t {
   Ok = 0,
@@ -145,13 +154,14 @@ struct HwStrView {
 };
 
 /**
- * Optional Lexicon mark attached to a resolved text span (byte offsets into
- * the span's UTF-8 text). Present only when the book declares Lexicon marks.
+ * Optional Lexicon mark attached to a published page's UTF-8 prose
+ * (byte offset and length into HwPageView::prose).
  */
 struct HwLexiconMark {
-  uint16_t lexiconId  = 0;
-  uint16_t startByte  = 0;
-  uint16_t byteLen    = 0;
+  uint16_t lexiconId     = 0;
+  uint32_t startByte     = 0;
+  uint32_t byteLen       = 0;
+  bool     firstExposure = false;
 };
 
 struct HwTextSpan {
@@ -211,9 +221,11 @@ struct HwPageView {
   uint32_t            spanCount    = 0;
   const HwStrView*    cast         = nullptr;
   uint32_t            castCount    = 0;
-  const HwChoiceView* choices      = nullptr;  /* Empty when viewing a turned-back page (re-read only) */
-  uint32_t            choiceCount  = 0;
-  bool                atEdge       = true;     /* True iff cursor == furthest */
+  const HwChoiceView*  choices          = nullptr;  /* Empty when viewing a turned-back page (re-read only) */
+  uint32_t             choiceCount      = 0;
+  const HwLexiconMark* lexiconMarks     = nullptr;  /* Compile-time lexicon marks in `prose` */
+  uint32_t             lexiconMarkCount = 0;
+  bool                 atEdge           = true;     /* True iff cursor == furthest */
   bool                canTurnBack  = false;    /* True iff cursor > turnBackFloor */
   bool                canTurnFwd   = false;    /* True iff cursor < furthest */
   bool                complete     = false;    /* True iff book reached Complete and atEdge */
@@ -236,6 +248,18 @@ struct HwJournalEntryView {
   uint16_t  segmentId = 0;
   uint16_t  day       = 0;
   HwStrView text;
+};
+
+struct HwPackView {
+  bool      available = false; /* True once the book-declared pack condition is met */
+  HwStrView coinBand;          /* Coin amount in words only (book-declared band text) */
+  uint32_t  itemCount = 0;     /* Number of distinct held items in first-gained order */
+};
+
+struct HwLexiconEntryView {
+  uint16_t  termId = 0;
+  HwStrView headword;
+  HwStrView definition;
 };
 
 struct HwBookInfo {
@@ -372,6 +396,15 @@ HwStatus turnForward(Reading* reading);
 /** Inspect rendered journal entries accumulated so far. */
 HwStatus journalCount(const Reading* reading, uint32_t* outCount);
 HwStatus journalEntry(const Reading* reading, uint32_t index, HwJournalEntryView* outEntry);
+
+/** Inspect what the explorer carries at the reading's furthest point (Pack). */
+HwStatus packView(const Reading* reading, HwPackView* outPack);
+HwStatus packItem(const Reading* reading, uint32_t index, HwStrView* outLabel);
+
+/** Inspect Lexicon terms seen in this reading (alphabetical by headword) and by term ID. */
+HwStatus lexiconSeenCount(const Reading* reading, uint32_t* outCount);
+HwStatus lexiconSeenEntry(const Reading* reading, uint32_t index, HwLexiconEntryView* outEntry);
+HwStatus lexiconEntry(const Book* book, uint16_t termId, HwLexiconEntryView* outEntry);
 
 /* ========================================================================= *
  *  Save v2 Serialization (Binary & Lossless JSON)                           *

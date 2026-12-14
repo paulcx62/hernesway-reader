@@ -18,6 +18,36 @@ namespace hernesway {
 
 namespace detail {
 
+struct TextLexMark {
+  uint16_t termId    = 0;
+  uint16_t startByte = 0;
+  uint16_t byteLen   = 0;
+};
+
+struct ItemLabelDef {
+  HwStr singular;
+  HwStr plural;
+};
+
+struct CoinBandDef {
+  int32_t minCoin = 0;
+  HwStr   text;
+};
+
+struct LexiconEntryDef {
+  HwStr headword;
+  HwStr definition;
+};
+
+struct NodeLexEntry {
+  uint32_t        nodeId = 0;
+  HwVec<uint16_t> termIds;
+};
+
+struct CompatDigest {
+  uint8_t bytes[32] = {};
+};
+
 struct SegmentDirEntry {
   uint16_t segId = 0;
   uint64_t fileOffset = 0;
@@ -219,9 +249,11 @@ struct CachedBlock {
   HwVec<uint32_t>                         ebIds;
   HwVec<uint32_t>                         ebOffsets;      // size = ebIds.size() + 1
   HwVec<int32_t>                          flatEffIds;
-  HwVec<Selector>                         selectors;
-  HwVec<std::pair<uint32_t, HwStr>>       texts;
-  HwVec<std::pair<uint32_t, Span>>        spans;
+  HwVec<Selector>                                  selectors;
+  HwVec<std::pair<uint32_t, HwStr>>                texts;
+  HwVec<uint32_t>                                  textMarkOffsets; // size = texts.size() + 1 (0 if no marks)
+  HwVec<TextLexMark>                               flatTextMarks;
+  HwVec<std::pair<uint32_t, Span>>                 spans;
 };
 
 }  // namespace detail
@@ -242,9 +274,11 @@ class Book : public BookHeapHolder {
   HwOpenConfig   config{};
 
   // Header + Manifest
+  uint16_t      formatMinor = 2;
   detail::HwStr bookId;
   detail::HwStr editionLabel;
   uint8_t       editionDigest[32] = {};
+  detail::HwVec<detail::CompatDigest> compatDigests;
   bool          devSigned = false;
   uint32_t      limitProgLen = 0, limitStack = 0, limitTransitions = 0, limitReturnDepth = 0, limitOutputBytes = 0;
   detail::Target startTarget;
@@ -293,6 +327,14 @@ class Book : public BookHeapHolder {
 
   detail::HwVec<uint8_t> nodeSegMap;
   detail::HwVec<uint8_t> selectorSegMap;
+
+  // S3.11 Pack & Lexicon Resident Tables (formatMinor >= 3)
+  uint16_t                             packAvailFlag = detail::NO_ID_U16;
+  uint16_t                             coinCounterId = detail::NO_ID_U16;
+  detail::HwVec<detail::CoinBandDef>   coinBands;
+  detail::HwVec<detail::ItemLabelDef>  itemLabels;
+  detail::HwVec<detail::LexiconEntryDef> lexicon;
+  detail::HwVec<detail::NodeLexEntry>  nodeLexTerms; // sorted by nodeId for v1 migration
 
   // Active & Preloaded Segment Index
   detail::SegmentIndex activeSeg;
@@ -391,7 +433,11 @@ class Book : public BookHeapHolder {
   }
   HwStatus getSelector(uint32_t sid, const detail::Selector** outSel);
   HwStatus getText(uint32_t tid, const detail::HwStr** outText);
+  HwStatus getTextWithMarks(uint32_t tid, const detail::HwStr** outText,
+                            const detail::TextLexMark** outMarks, uint16_t* outMarkCount);
   HwStatus getSharedSpan(uint32_t spId, const detail::Span** outSpan);
+  bool     isCompatDigest(const uint8_t d[32]) const noexcept;
+  const detail::NodeLexEntry* findNodeLexTerms(uint32_t originNodeId) const noexcept;
 
  private:
   HwStatus loadSegmentIndexInto(uint16_t segId, detail::SegmentIndex& dst);

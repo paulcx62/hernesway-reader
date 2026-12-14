@@ -549,8 +549,10 @@ HwStatus Book::preloadSegment(uint16_t segId) {
   hasPreloadedSeg = false;
   // Evict only enough older cached blocks to make headroom for the preloaded segment index
   // (without wiping the entire block cache to 0 or clearing decodedNode).
+  // The 2x multiplier accounts for decoded STL vector/map overhead relative to raw index bytes.
+  static constexpr uint32_t PRELOAD_INDEX_HEADROOM_MULT = 2u;
   const auto* dir = findSegDir(segId);
-  uint32_t needBytes = dir ? (dir->indexRawLen * 2u) : config.blockCacheBytes;
+  uint32_t needBytes = dir ? (dir->indexRawLen * PRELOAD_INDEX_HEADROOM_MULT) : config.blockCacheBytes;
   if (needBytes > config.blockCacheBytes) needBytes = config.blockCacheBytes;
   evictIfNeeded(needBytes);
   HwStatus st = loadSegmentIndexInto(segId, preloadedSeg);
@@ -804,9 +806,25 @@ HwStatus Book::loadBlock(uint16_t segId, uint16_t blockId, const detail::CachedB
       break;
     case detail::BlockKind::Text:
       cb->texts.reserve(count);
+      if (formatMinor >= 3) {
+        cb->textMarkOffsets.reserve(size_t(count) + 1u);
+        cb->textMarkOffsets.push_back(0);
+      }
       for (uint16_t i = 0; i < count && !r.err; ++i) {
         uint32_t tid = r.varu();
         cb->texts.push_back({tid, r.str32()});
+        if (formatMinor >= 3) {
+          uint16_t mCnt = r.u16();
+          if (!r.checkCount(mCnt, 6u, HW_SAVE_MAX_PAGE_LEX_MARKS)) break;
+          for (uint16_t m = 0; m < mCnt && !r.err; ++m) {
+            detail::TextLexMark tm;
+            tm.termId = r.u16();
+            tm.startByte = r.u16();
+            tm.byteLen = r.u16();
+            cb->flatTextMarks.push_back(tm);
+          }
+          cb->textMarkOffsets.push_back(uint32_t(cb->flatTextMarks.size()));
+        }
       }
       break;
     case detail::BlockKind::SharedSpan:
@@ -1016,15 +1034,56 @@ HwStatus Book::getSelector(uint32_t sid, const detail::Selector** outSel) {
 }
 
 HwStatus Book::getText(uint32_t tid, const detail::HwStr** outText) {
+  return getTextWithMarks(tid, outText, nullptr, nullptr);
+}
+
+HwStatus Book::getTextWithMarks(uint32_t tid, const detail::HwStr** outText,
+                                const detail::TextLexMark** outMarks, uint16_t* outMarkCount) {
   uint16_t bid = 0;
   if (!bsearchRange<detail::RangeEntry>(activeSeg.ranges[5], tid, &bid)) return HwStatus::ErrInvalidArg;
   const detail::CachedBlock* blk = nullptr;
   HwStatus st = loadBlock(activeSeg.segId, bid, &blk);
   if (st != HwStatus::Ok) return st;
-  const auto* t = findSortedPair(blk->texts, tid);
-  if (!t) return HwStatus::ErrInternal;
-  *outText = t;
+  size_t lo = 0, hi = blk->texts.size();
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (blk->texts[mid].first < tid) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo >= blk->texts.size() || blk->texts[lo].first != tid) return HwStatus::ErrInternal;
+  *outText = &blk->texts[lo].second;
+  if (outMarks && outMarkCount) {
+    if (lo + 1u < blk->textMarkOffsets.size()) {
+      uint32_t m0 = blk->textMarkOffsets[lo];
+      uint32_t m1 = blk->textMarkOffsets[lo + 1u];
+      *outMarks = (m1 > m0) ? (blk->flatTextMarks.data() + m0) : nullptr;
+      *outMarkCount = uint16_t(m1 - m0);
+    } else {
+      *outMarks = nullptr;
+      *outMarkCount = 0;
+    }
+  }
   return HwStatus::Ok;
+}
+
+bool Book::isCompatDigest(const uint8_t d[32]) const noexcept {
+  for (const auto& cd : compatDigests) {
+    if (std::memcmp(cd.bytes, d, 32) == 0) return true;
+  }
+  return false;
+}
+
+const detail::NodeLexEntry* Book::findNodeLexTerms(uint32_t originNodeId) const noexcept {
+  size_t lo = 0, hi = nodeLexTerms.size();
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (nodeLexTerms[mid].nodeId < originNodeId) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < nodeLexTerms.size() && nodeLexTerms[lo].nodeId == originNodeId) {
+    return &nodeLexTerms[lo];
+  }
+  return nullptr;
 }
 
 HwStatus Book::getSharedSpan(uint32_t spId, const detail::Span** outSpan) {
@@ -1063,7 +1122,7 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
   uint32_t sigOffset = hr.u32();
   uint32_t headerCrc = hr.u32();
 
-  if (fmtMajor != 0 || fmtMinor != 2 || contractVer != HW_CONTRACT_VERSION ||
+  if (fmtMajor != 0 || (fmtMinor != 2 && fmtMinor != 3) || contractVer != HW_CONTRACT_VERSION ||
       minCoreMajor > HW_CORE_VERSION_MAJOR ||
       (minCoreMajor == HW_CORE_VERSION_MAJOR && minCoreMinor > HW_CORE_VERSION_MINOR)) {
     return HwStatus::ErrUnsupportedVersion;
@@ -1175,6 +1234,15 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
     book->approaches[i].preloadSeg = mr.u16();
   }
   mr.skip(8 + 4 + 32); // diagOffset, diagLen, diagSha256
+  book->formatMinor = fmtMinor;
+  if (fmtMinor >= 3) {
+    uint16_t compatCnt = mr.u16();
+    if (!mr.checkCount(compatCnt, 32u, 64u)) return failBook(HwStatus::ErrCorruptHeader);
+    book->compatDigests.resize(compatCnt);
+    for (uint16_t i = 0; i < compatCnt && !mr.err; ++i) {
+      mr.copyBytes(book->compatDigests[i].bytes, 32);
+    }
+  }
   if (mr.err) return failBook(HwStatus::ErrCorruptHeader);
   manifestBuf.clear();
   manifestBuf.shrink_to_fit();
@@ -1341,11 +1409,52 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
 
   // 8-bit Segment Ownership Maps (Amendment A1)
   uint32_t nMapLen = rr.u32();
+  if (!rr.checkCount(nMapLen, 1u, 1048576u)) return failBook(HwStatus::ErrCorruptHeader);
   book->nodeSegMap.resize(nMapLen);
   rr.copyBytes(book->nodeSegMap.data(), nMapLen);
   uint32_t sMapLen = rr.u32();
+  if (!rr.checkCount(sMapLen, 1u, 1048576u)) return failBook(HwStatus::ErrCorruptHeader);
   book->selectorSegMap.resize(sMapLen);
   rr.copyBytes(book->selectorSegMap.data(), sMapLen);
+
+  // S3.11 Pack & Lexicon Resident Tables (formatMinor >= 3)
+  if (fmtMinor >= 3) {
+    book->packAvailFlag = rr.u16();
+    book->coinCounterId = rr.u16();
+    uint16_t cbCnt = rr.u16();
+    if (!rr.checkCount(cbCnt, 6u, 64u)) return failBook(HwStatus::ErrCorruptHeader);
+    book->coinBands.resize(cbCnt);
+    for (uint16_t i = 0; i < cbCnt && !rr.err; ++i) {
+      book->coinBands[i].minCoin = rr.i32();
+      book->coinBands[i].text = rr.str16();
+    }
+    uint16_t ilCnt = rr.u16();
+    if (!rr.checkCount(ilCnt, 4u, 1024u)) return failBook(HwStatus::ErrCorruptHeader);
+    book->itemLabels.resize(ilCnt);
+    for (uint16_t i = 0; i < ilCnt && !rr.err; ++i) {
+      book->itemLabels[i].singular = rr.str16();
+      book->itemLabels[i].plural = rr.str16();
+    }
+    uint16_t lxCnt = rr.u16();
+    if (!rr.checkCount(lxCnt, 4u, 1024u)) return failBook(HwStatus::ErrCorruptHeader);
+    book->lexicon.resize(lxCnt);
+    for (uint16_t i = 0; i < lxCnt && !rr.err; ++i) {
+      book->lexicon[i].headword = rr.str16();
+      book->lexicon[i].definition = rr.str16();
+    }
+    uint32_t nlCnt = rr.u32();
+    if (!rr.checkCount(nlCnt, 6u, 65536u)) return failBook(HwStatus::ErrCorruptHeader);
+    book->nodeLexTerms.resize(nlCnt);
+    for (uint32_t i = 0; i < nlCnt && !rr.err; ++i) {
+      book->nodeLexTerms[i].nodeId = rr.u32();
+      uint16_t tCnt = rr.u16();
+      if (!rr.checkCount(tCnt, 2u, 1024u)) return failBook(HwStatus::ErrCorruptHeader);
+      book->nodeLexTerms[i].termIds.resize(tCnt);
+      for (uint16_t k = 0; k < tCnt && !rr.err; ++k) {
+        book->nodeLexTerms[i].termIds[k] = rr.u16();
+      }
+    }
+  }
 
   if (rr.err) return failBook(HwStatus::ErrCorruptHeader);
 

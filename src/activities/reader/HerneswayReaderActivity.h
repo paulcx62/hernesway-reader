@@ -29,6 +29,11 @@ class HerneswayReaderActivity final : public ReaderActivity {
     int16_t y;
     EpdFontFamily::Style style;
     std::string text;
+    // A lexicon word met for the first time: its term, and the dotted underline
+    // (from x + underlineX, underlineWidth wide). Tapping it shows the definition.
+    int16_t lexTerm = -1;
+    int16_t underlineX = 0;
+    int16_t underlineWidth = 0;
   };
   struct ChoiceRow {
     int16_t top;
@@ -108,7 +113,19 @@ class HerneswayReaderActivity final : public ReaderActivity {
 
   // A screen drawn by the host in place of the current page. EndOfDay and
   // EndOfBook belong to the reading's place; the others are drawn over it.
-  enum class HostScreen : uint8_t { None, EndOfDay, EndOfBook, Readings, ConfirmNew, Menu, Journal, Recap, Unopenable };
+  enum class HostScreen : uint8_t {
+    None,
+    EndOfDay,
+    EndOfBook,
+    Readings,
+    ConfirmNew,
+    Menu,
+    Journal,
+    Pack,
+    Lexicon,
+    Recap,
+    Unopenable
+  };
   enum RowAction : uint32_t {
     ROW_MORNING = 1,
     ROW_NEW_READING,
@@ -120,10 +137,16 @@ class HerneswayReaderActivity final : public ReaderActivity {
     ROW_JOURNAL,
     ROW_READINGS,
     ROW_SETTINGS,
+    ROW_PACK,
+    ROW_LEXICON,
   };
   static uint32_t rowCode(RowAction action, uint16_t arg = 0) { return (uint32_t(action) << 16) | arg; }
   static bool isOverlay(HostScreen s) {
     return s != HostScreen::None && s != HostScreen::EndOfDay && s != HostScreen::EndOfBook;
+  }
+  // Host screens read like a story page: several screens, turned with the page buttons.
+  static bool isPaged(HostScreen s) {
+    return s == HostScreen::Journal || s == HostScreen::Pack || s == HostScreen::Lexicon;
   }
   HostScreen host = HostScreen::None;
   bool hostLaidOut = false;
@@ -134,6 +157,8 @@ class HerneswayReaderActivity final : public ReaderActivity {
   std::string recapHead;
   std::vector<hwreadings::JournalLine> recapJournal;
   std::string unopenableText;
+  // A lexicon definition shown over the page after a tap on its word; -1 when none.
+  int lexiconCard = -1;
 
   // The book's readings; the open one is readingNumber (0 while choosing).
   hwreadings::Index readings;
@@ -167,6 +192,11 @@ class HerneswayReaderActivity final : public ReaderActivity {
   hernesway::HwStatus openStatus = hernesway::HwStatus::Ok;
   bool bookFileMissing = false;
   bool restoreFailed = false;
+  bool restoreMayRetry = false;  // the save was left in place: the failure was not the save's
+  const char* restoreMessage() const {
+    return restoreMayRetry ? "This reading can\xE2\x80\x99t be opened just now. Try again after restarting the reader."
+                           : "This reading can\xE2\x80\x99t be opened. Its save has been kept on the card.";
+  }
   bool openCore();
   void closeCore();
   bool loadReadingsIndex();
@@ -186,7 +216,20 @@ class HerneswayReaderActivity final : public ReaderActivity {
   bool backPressed() const;
   void openTextSettings();
   void buildRecap();
+  struct PagedPara {
+    std::string text;
+    EpdFontFamily::Style style;
+    int gapAfter;       // in sixths of a line
+    bool keepWithNext;  // a heading: not left alone at the foot of a screen
+  };
+  void layoutPaged(const char* heading, const std::vector<PagedPara>& paras);
   void layoutJournal();
+  void layoutPack();
+  void layoutLexicon();
+  std::vector<RowAction> menuRows() const;
+  int menuIndex(RowAction action) const;
+  int lexiconWordAt(int x, int y) const;
+  void drawLexiconCard() const;
   void setSleepCard();
   std::vector<hwreadings::JournalLine> readJournal(uint32_t last) const;
   void leaveEndOfDay();

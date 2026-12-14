@@ -736,10 +736,15 @@ sit at the end of the last screen.
 - **Readings:** with two or more readings, the book opens on a list of them (most recent first and
   highlighted). Choose one to carry on, or "Begin a new reading". End of Book offers "Begin a new reading" or
   Library. Your progress is saved as you read, in `/hernesway/readings/<book-id>/`.
-- **Menu:** Home (on its default setting) or Back opens the Hernesway menu: Continue reading, Journal, Readings, Settings (the reader's
-  text settings) and Library. Back goes up one level, and from the menu returns to your page. **Library** is
+- **Menu:** Home (on its default setting) or Back opens the Hernesway menu: Continue reading, Journal, Pack
+  (once the story gives you one), Lexicon (once you have met a word), Readings, Settings (the reader's text
+  settings) and Library. Back goes up one level, and from the menu returns to your page. **Library** is
   the way out of the book; reopening it returns you to the same screen.
 - **Journal:** the journal so far, by Day, newest Day first. Next and Prev page through it.
+- **Pack:** what you carry, in the book's own words, and your coin in words, never as a number.
+- **Lexicon:** the first time a less familiar word appears, it has a dotted underline; tap it to see a short
+  definition, and tap anywhere or press a button to close it. The Lexicon in the menu lists the words you have
+  met so far, with their definitions.
 - **Sleep screen:** with a Hernesway book open, the device sleeps on a Hernesway screen showing the Day,
   place, time and weather, whatever the sleep-screen setting.
 - **"Last time…":** after 8 hours or more away, or on the first opening after the device was switched off and
@@ -749,8 +754,9 @@ sit at the end of the last screen.
   the image, then open the book once. To show a changed image, delete the book's `/.crosspoint/hwb_…` folder; **Clear Reading Cache** also works,
   but it resets reading progress for your other books (Hernesway readings are kept). Files the
   reader keeps in `/hernesway/` are not listed in the Library.
-- **A book that can't be opened** shows a message and a way back. A reading whose save can't be restored is
+- **A book that can't be opened** shows a message and a way back. A reading whose save is damaged is
   set aside as `rN.hws2.old` (or `.old2`, `.old3`…; never deleted) and leaves the list, and you can begin a new reading.
+  If the save could not be read for another reason (for example, the card), it stays where it is: restart and try again.
 
 ## 5. Reader Menu
 

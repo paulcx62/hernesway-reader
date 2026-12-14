@@ -72,6 +72,7 @@ struct CachedPage {
   HwVec<HwStr>        spanTexts;
   HwVec<HwStr>        cast;
   HwVec<SavedChoice>  choices;
+  HwVec<HwLexiconMark> lexiconMarks;
 
   void preReserve() {
     weather.reserve(64);
@@ -81,6 +82,7 @@ struct CachedPage {
     spanTexts.reserve(16);
     cast.reserve(8);
     choices.reserve(32);
+    lexiconMarks.reserve(8);
   }
 
   void clearKeepCapacity() {
@@ -91,6 +93,7 @@ struct CachedPage {
     spanTexts.clear();
     cast.clear();
     choices.clear();
+    lexiconMarks.clear();
   }
 };
 
@@ -138,6 +141,8 @@ struct ReadingState {
   HwVec<uint8_t>                flags;
   HwVec<int32_t>                counters;
   HwVec<uint16_t>               items;
+  HwVec<uint16_t>               itemOrder;   // S3.11: held item IDs in first-gained order
+  HwVec<uint8_t>                lexiconSeen; // S3.11: bitset of seen lexicon term IDs
   HwVec<HwVec<uint8_t>>         once;
   HwVec<detail::Target>         returns;
   HwVec<uint16_t>               deadlines;
@@ -396,6 +401,8 @@ struct EvalScratch {
   HwVec<uint8_t>        rbFlags;
   HwVec<int32_t>        rbCounters;
   HwVec<uint16_t>       rbItems;
+  HwVec<uint16_t>       rbItemOrder;
+  HwVec<uint8_t>        rbLexiconSeen;
   HwVec<HwVec<uint8_t>> rbOnce;
   HwVec<detail::Target> rbReturns;
   HwVec<uint16_t>       rbDeadlines;
@@ -1198,7 +1205,8 @@ struct EvalCtx {
       bool                   hasClockOverride,
       int32_t                clockOverride,
       HwStr*                 outConcat,
-      HwVec<HwStr>*          outParts) {
+      HwVec<HwStr>*          outParts,
+      HwVec<HwLexiconMark>*  outMarks = nullptr) {
     outConcat->clear();
     if (outParts) outParts->clear();
     for (uint32_t spId : spanIds) {
@@ -1224,11 +1232,25 @@ struct EvalCtx {
         tid = known ? sl.name : sl.descriptor;
       }
       const HwStr* txt = nullptr;
-      res = book->getText(tid, &txt);
+      const detail::TextLexMark* tMarks = nullptr;
+      uint16_t tMarkCnt = 0;
+      if (outMarks) {
+        res = book->getTextWithMarks(tid, &txt, &tMarks, &tMarkCnt);
+      } else {
+        res = book->getText(tid, &txt);
+      }
       if (res != HwStatus::Ok) return res;
       if (outConcat->size() + txt->size() > book->limitOutputBytes) return HwStatus::ErrOutputLimit;
+      uint32_t baseOff = uint32_t(outConcat->size());
       outConcat->append(*txt);
       if (outParts) outParts->push_back(*txt);
+      if (outMarks && tMarks && tMarkCnt > 0) {
+        for (uint16_t m = 0; m < tMarkCnt; ++m) {
+          if (outMarks->size() < HW_SAVE_MAX_PAGE_LEX_MARKS) {
+            outMarks->push_back({tMarks[m].termId, baseOff + tMarks[m].startByte, tMarks[m].byteLen, false});
+          }
+        }
+      }
     }
     return HwStatus::Ok;
   }
@@ -1336,10 +1358,16 @@ struct EvalCtx {
         }
         case detail::EffectOp::Give: {
           if (localEf.id >= st->items.size()) return HwStatus::ErrInvalidArg;
-          uint32_t cnt = uint32_t(st->items[localEf.id]) + uint32_t(localEf.minV);
+          uint16_t prevCnt = st->items[localEf.id];
+          uint32_t cnt = uint32_t(prevCnt) + uint32_t(localEf.minV);
           if (cnt > book->itemMax[localEf.id]) return HwStatus::ErrInternal;
-          if (st->items[localEf.id] != uint16_t(cnt)) {
+          if (prevCnt != uint16_t(cnt)) {
             st->items[localEf.id] = uint16_t(cnt);
+            if (prevCnt == 0 && cnt > 0) {
+              bool already = false;
+              for (uint16_t x : st->itemOrder) if (x == localEf.id) { already = true; break; }
+              if (!already) st->itemOrder.push_back(uint16_t(localEf.id));
+            }
             sc->onItemWrite();
           }
           break;
@@ -1347,12 +1375,20 @@ struct EvalCtx {
         case detail::EffectOp::TakeOne:
           if (localEf.id >= st->items.size() || st->items[localEf.id] == 0) return HwStatus::ErrInternal;
           st->items[localEf.id]--;
+          if (st->items[localEf.id] == 0) {
+            for (auto it = st->itemOrder.begin(); it != st->itemOrder.end(); ++it) {
+              if (*it == localEf.id) { st->itemOrder.erase(it); break; }
+            }
+          }
           sc->onItemWrite();
           break;
         case detail::EffectOp::TakeAll:
           if (localEf.id >= st->items.size()) return HwStatus::ErrInvalidArg;
           if (st->items[localEf.id] != 0) {
             st->items[localEf.id] = 0;
+            for (auto it = st->itemOrder.begin(); it != st->itemOrder.end(); ++it) {
+              if (*it == localEf.id) { st->itemOrder.erase(it); break; }
+            }
             sc->onItemWrite();
           }
           break;
@@ -2083,8 +2119,19 @@ struct EvalCtx {
       if (book->getText(uint32_t(hBnd), &txtPtr) == HwStatus::Ok && txtPtr) cp.band = *txtPtr;
       if (book->getText(nodePtr->hdrTitle, &txtPtr) == HwStatus::Ok && txtPtr) cp.title = *txtPtr;
 
-      res = renderSpanList(nodePtr->presentation, false, 0, &cp.prose, &cp.spanTexts);
+      res = renderSpanList(nodePtr->presentation, false, 0, &cp.prose, &cp.spanTexts, &cp.lexiconMarks);
       if (res != HwStatus::Ok) return res;
+      // Mark first exposures in the reading's lexicon seen-set (strictly additive)
+      if (!book->lexicon.empty() && !cp.lexiconMarks.empty()) {
+        for (auto& lm : cp.lexiconMarks) {
+          if (lm.lexiconId < book->lexicon.size() && !bitHas(st->lexiconSeen, lm.lexiconId)) {
+            bitSet(st->lexiconSeen, lm.lexiconId, true);
+            lm.firstExposure = true;
+          } else {
+            lm.firstExposure = false;
+          }
+        }
+      }
 
       for (const auto& cm : nodePtr->cast) {
         bool ok = false;
@@ -2227,9 +2274,14 @@ HwStatus newReading(Book* book, uint32_t identitySeed, Reading** outReading) {
   }
 
   r->st.items.assign(book->itemCount, 0);
+  r->st.itemOrder.reserve(book->itemCount);
   for (const auto& [id, cnt] : book->initialItems) {
-    if (id < r->st.items.size()) r->st.items[id] = cnt;
+    if (id < r->st.items.size()) {
+      r->st.items[id] = cnt;
+      if (cnt > 0) r->st.itemOrder.push_back(id);
+    }
   }
+  r->st.lexiconSeen.assign((book->lexicon.size() + 7u) / 8u, 0);
 
   r->st.once.resize(book->onceBankCount);
   for (uint16_t b = 0; b < book->onceBankCount; ++b) {
@@ -2240,6 +2292,9 @@ HwStatus newReading(Book* book, uint32_t identitySeed, Reading** outReading) {
   r->sc.rbFlags = r->st.flags;
   r->sc.rbCounters = r->st.counters;
   r->sc.rbItems = r->st.items;
+  r->sc.rbItemOrder.reserve(book->itemCount);
+  r->sc.rbItemOrder = r->st.itemOrder;
+  r->sc.rbLexiconSeen = r->st.lexiconSeen;
   r->sc.rbOnce = r->st.once;
 
   if (book->config.enableDiagnostics) {
@@ -2329,6 +2384,8 @@ HwStatus currentPage(const Reading* reading, HwPageView* outPage) {
   }
   outPage->cast = reading->viewCast.data();
   outPage->castCount = uint32_t(reading->viewCast.size());
+  outPage->lexiconMarks = cp->lexiconMarks.empty() ? nullptr : cp->lexiconMarks.data();
+  outPage->lexiconMarkCount = uint32_t(cp->lexiconMarks.size());
 
   bool atEdge = (st.cursorIndex == st.furthestIndex);
   outPage->atEdge = atEdge;
@@ -2406,6 +2463,8 @@ HwStatus choose(Reading* reading, uint32_t choiceId, HwTurnResult* outResult) {
   sc.rbFlags.assign(cur.flags.begin(), cur.flags.end());
   sc.rbCounters.assign(cur.counters.begin(), cur.counters.end());
   sc.rbItems.assign(cur.items.begin(), cur.items.end());
+  sc.rbItemOrder.assign(cur.itemOrder.begin(), cur.itemOrder.end());
+  sc.rbLexiconSeen.assign(cur.lexiconSeen.begin(), cur.lexiconSeen.end());
   if (sc.rbOnce.size() != cur.once.size()) sc.rbOnce.resize(cur.once.size());
   for (size_t b = 0; b < cur.once.size(); ++b) sc.rbOnce[b].assign(cur.once[b].begin(), cur.once[b].end());
   sc.rbReturns.assign(cur.returns.begin(), cur.returns.end());
@@ -2424,6 +2483,8 @@ HwStatus choose(Reading* reading, uint32_t choiceId, HwTurnResult* outResult) {
     cur.flags.assign(sc.rbFlags.begin(), sc.rbFlags.end());
     cur.counters.assign(sc.rbCounters.begin(), sc.rbCounters.end());
     cur.items.assign(sc.rbItems.begin(), sc.rbItems.end());
+    cur.itemOrder.assign(sc.rbItemOrder.begin(), sc.rbItemOrder.end());
+    cur.lexiconSeen.assign(sc.rbLexiconSeen.begin(), sc.rbLexiconSeen.end());
     for (size_t b = 0; b < sc.rbOnce.size(); ++b) cur.once[b].assign(sc.rbOnce[b].begin(), sc.rbOnce[b].end());
     cur.returns.assign(sc.rbReturns.begin(), sc.rbReturns.end());
     cur.deadlines.assign(sc.rbDeadlines.begin(), sc.rbDeadlines.end());
@@ -2544,6 +2605,104 @@ HwStatus journalEntry(const Reading* reading, uint32_t index, HwJournalEntryView
 }
 
 /* ========================================================================= *
+ *  Pack & Lexicon Public API (S3.11)                                        *
+ * ========================================================================= */
+
+HwStatus packView(const Reading* reading, HwPackView* outPack) {
+  if (!reading || !outPack) return HwStatus::ErrInvalidArg;
+  *outPack = HwPackView{};
+  const Book* b = reading->book;
+  const auto& st = reading->st;
+  if (b->packAvailFlag != detail::NO_ID_U16 && !bitHas(st.flags, b->packAvailFlag)) {
+    outPack->available = false;
+    return HwStatus::Ok;
+  }
+  outPack->available = true;
+  if (b->coinCounterId != detail::NO_ID_U16 && b->coinCounterId < st.counters.size() && !b->coinBands.empty()) {
+    int32_t coins = st.counters[b->coinCounterId];
+    const detail::CoinBandDef* best = &b->coinBands[0];
+    for (const auto& cb : b->coinBands) {
+      if (coins >= cb.minCoin) best = &cb;
+    }
+    outPack->coinBand = {best->text.data(), uint32_t(best->text.size())};
+  }
+  uint32_t cnt = 0;
+  for (uint16_t id : st.itemOrder) {
+    if (id < st.items.size() && st.items[id] > 0) cnt++;
+  }
+  outPack->itemCount = cnt;
+  return HwStatus::Ok;
+}
+
+HwStatus packItem(const Reading* reading, uint32_t index, HwStrView* outLabel) {
+  if (!reading || !outLabel) return HwStatus::ErrInvalidArg;
+  const Book* b = reading->book;
+  const auto& st = reading->st;
+  if (b->packAvailFlag != detail::NO_ID_U16 && !bitHas(st.flags, b->packAvailFlag)) {
+    return HwStatus::ErrInvalidArg;
+  }
+  uint32_t seen = 0;
+  for (uint16_t id : st.itemOrder) {
+    if (id >= st.items.size() || st.items[id] == 0) continue;
+    if (seen == index) {
+      if (id < b->itemLabels.size()) {
+        const auto& lbl = b->itemLabels[id];
+        const HwStr& s = (st.items[id] > 1u && !lbl.plural.empty()) ? lbl.plural : lbl.singular;
+        *outLabel = {s.data(), uint32_t(s.size())};
+      } else if (id < b->items.size()) {
+        *outLabel = {b->items[id].data(), uint32_t(b->items[id].size())};
+      } else {
+        *outLabel = {nullptr, 0};
+      }
+      return HwStatus::Ok;
+    }
+    seen++;
+  }
+  return HwStatus::ErrInvalidArg;
+}
+
+HwStatus lexiconSeenCount(const Reading* reading, uint32_t* outCount) {
+  if (!reading || !outCount) return HwStatus::ErrInvalidArg;
+  const Book* b = reading->book;
+  const auto& st = reading->st;
+  uint32_t cnt = 0;
+  for (size_t i = 0; i < b->lexicon.size(); ++i) {
+    if (bitHas(st.lexiconSeen, i)) cnt++;
+  }
+  *outCount = cnt;
+  return HwStatus::Ok;
+}
+
+HwStatus lexiconSeenEntry(const Reading* reading, uint32_t index, HwLexiconEntryView* outEntry) {
+  if (!reading || !outEntry) return HwStatus::ErrInvalidArg;
+  const Book* b = reading->book;
+  const auto& st = reading->st;
+  uint32_t seen = 0;
+  // Book::lexicon is stored sorted alphabetically by headword, so linear scan yields alphabetical order!
+  for (size_t i = 0; i < b->lexicon.size(); ++i) {
+    if (!bitHas(st.lexiconSeen, i)) continue;
+    if (seen == index) {
+      const auto& lx = b->lexicon[i];
+      outEntry->termId = uint16_t(i);
+      outEntry->headword = {lx.headword.data(), uint32_t(lx.headword.size())};
+      outEntry->definition = {lx.definition.data(), uint32_t(lx.definition.size())};
+      return HwStatus::Ok;
+    }
+    seen++;
+  }
+  return HwStatus::ErrInvalidArg;
+}
+
+HwStatus lexiconEntry(const Book* book, uint16_t termId, HwLexiconEntryView* outEntry) {
+  if (!book || !outEntry || termId >= book->lexicon.size()) return HwStatus::ErrInvalidArg;
+  const auto& lx = book->lexicon[termId];
+  outEntry->termId = termId;
+  outEntry->headword = {lx.headword.data(), uint32_t(lx.headword.size())};
+  outEntry->definition = {lx.definition.data(), uint32_t(lx.definition.size())};
+  return HwStatus::Ok;
+}
+
+/* ========================================================================= *
  *  Save v2 Binary (HWS2)                                                    *
  * ========================================================================= */
 
@@ -2552,6 +2711,21 @@ HwStatus saveBinary(const Reading* reading, uint8_t* dst, size_t cap, size_t* ou
   detail::HeapScope scope(&reading->book->heap);
   const auto& st = reading->st;
   const Book* b = reading->book;
+
+  // S3.11 §5.1 Write-side enforcement of named Save caps so Core can never write a save it won't read back
+  const uint32_t maxRet = (b->limitReturnDepth > 0 && b->limitReturnDepth < HW_SAVE_MAX_RETURNS)
+                              ? b->limitReturnDepth
+                              : HW_SAVE_MAX_RETURNS;
+  const size_t maxJournal = b->journals.size() + HW_SAVE_MAX_JOURNAL_HEADROOM;
+  const size_t effMaxJournal = maxJournal > 4096u ? 4096u : maxJournal;
+  if (st.returns.size() > maxRet ||
+      st.history.size() > HW_SAVE_MAX_HISTORY ||
+      st.turnBackCache.size() > HW_TURN_BACK_CACHE_CAP ||
+      st.journal.size() > effMaxJournal ||
+      st.snapshots.size() > HW_SAVE_MAX_SNAPSHOTS ||
+      st.log.size() > HW_SAVE_MAX_LOG) {
+    return HwStatus::ErrOutputLimit;
+  }
 
   // Single-pass zero-alloc serialization into pre-reserved reading->sc.saveBuf (56-byte header reserved at front!)
   HwVec<uint8_t>& buf = reading->sc.saveBuf;
@@ -2672,10 +2846,27 @@ HwStatus saveBinary(const Reading* reading, uint8_t* dst, size_t cap, size_t* ou
     payload.u32(l.id);
   }
 
+  // S3.11 (HWS2 version 2): itemOrder, lexiconSeen bitset, and per-cached-page lexicon marks
+  payload.u16(uint16_t(st.itemOrder.size()));
+  for (uint16_t id : st.itemOrder) payload.u16(id);
+  payload.u16(uint16_t(st.lexiconSeen.size()));
+  if (!st.lexiconSeen.empty()) payload.bytes(st.lexiconSeen.data(), st.lexiconSeen.size());
+  for (const auto& p : st.turnBackCache) {
+    uint16_t mCnt = uint16_t(p.lexiconMarks.size() > HW_SAVE_MAX_PAGE_LEX_MARKS ? HW_SAVE_MAX_PAGE_LEX_MARKS : p.lexiconMarks.size());
+    payload.u16(mCnt);
+    for (uint16_t i = 0; i < mCnt; ++i) {
+      const auto& m = p.lexiconMarks[i];
+      payload.u16(m.lexiconId);
+      payload.u32(m.startByte);
+      payload.u32(m.byteLen);
+      payload.u8(m.firstExposure ? 1 : 0);
+    }
+  }
+
   // Fill 56-byte HWS2 Header in-place (zero copy!)
   uint8_t* hdr = buf.data();
   std::memcpy(hdr + 0, HWS2_MAGIC, 4);
-  hdr[4] = 1; hdr[5] = 0; // version 1
+  hdr[4] = 2; hdr[5] = 0; // version 2 (S3.11: Pack itemOrder + Lexicon seen-set & marks)
   hdr[6] = 0; hdr[7] = 0; // flags 0
   std::memcpy(hdr + 8, b->editionDigest, 32);
   auto putU32 = [](uint8_t* p, uint32_t v) {
@@ -2710,8 +2901,10 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   uint8_t digest[32];
   r.copyBytes(digest, 32);
   if (r.err) return HwStatus::ErrSaveFormat;
-  if (ver != 1) return HwStatus::ErrUnsupportedVersion;
-  if (std::memcmp(digest, book->editionDigest, 32) != 0) return HwStatus::ErrSaveDigestMismatch;
+  if (ver != 1 && ver != 2) return HwStatus::ErrUnsupportedVersion;
+  if (std::memcmp(digest, book->editionDigest, 32) != 0 && !book->isCompatDigest(digest)) {
+    return HwStatus::ErrSaveDigestMismatch;
+  }
 
   uint32_t identitySeed = r.u32();
   uint32_t revision = r.u32();
@@ -2802,8 +2995,11 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
     }
   }
 
+  const uint32_t maxRet = (book->limitReturnDepth > 0 && book->limitReturnDepth < HW_SAVE_MAX_RETURNS)
+                              ? book->limitReturnDepth
+                              : HW_SAVE_MAX_RETURNS;
   uint16_t retCnt = r.u16();
-  if (!r.checkCount(retCnt, 8u, 1024u)) return failRd(HwStatus::ErrSaveCorrupt);
+  if (!r.checkCount(retCnt, 8u, maxRet)) return failRd(HwStatus::ErrSaveCorrupt);
   st.returns.resize(retCnt);
   for (uint16_t i = 0; i < retCnt; ++i) st.returns[i] = detail::readTargetFixed(r);
 
@@ -2829,7 +3025,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   st.cursorIndex = r.u32();
   st.furthestIndex = r.u32();
   st.turnBackFloor = r.u32();
-  if (!r.checkCount(histCnt, 25u, 65536u)) return failRd(HwStatus::ErrSaveCorrupt);
+  if (!r.checkCount(histCnt, 25u, HW_SAVE_MAX_HISTORY)) return failRd(HwStatus::ErrSaveCorrupt);
   if (histCnt == 0) {
     if (st.cursorIndex != 0 || st.furthestIndex != 0 || st.turnBackFloor != 0) {
       return failRd(HwStatus::ErrSaveCorrupt);
@@ -2855,7 +3051,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint16_t tbCnt = r.u16();
-  if (!r.checkCount(tbCnt, 43u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
+  if (!r.checkCount(tbCnt, 43u, HW_SAVE_MAX_TURN_BACK_CACHE)) return failRd(HwStatus::ErrSaveCorrupt);
   st.turnBackCache.resize(tbCnt);
   for (uint16_t i = 0; i < tbCnt && !r.err; ++i) {
     auto& p = st.turnBackCache[i];
@@ -2904,7 +3100,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint16_t jCnt = r.u16();
-  const size_t maxJournal = book->journals.size() + 64u;
+  const size_t maxJournal = book->journals.size() + HW_SAVE_MAX_JOURNAL_HEADROOM;
   if (!r.checkCount(jCnt, 8u, maxJournal > 4096u ? 4096u : maxJournal)) {
     return failRd(HwStatus::ErrSaveCorrupt);
   }
@@ -2917,7 +3113,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint16_t snCnt = r.u16();
-  if (!r.checkCount(snCnt, 78u, 256u)) return failRd(HwStatus::ErrSaveCorrupt);
+  if (!r.checkCount(snCnt, 78u, HW_SAVE_MAX_SNAPSHOTS)) return failRd(HwStatus::ErrSaveCorrupt);
   st.snapshots.resize(snCnt);
   for (uint16_t i = 0; i < snCnt && !r.err; ++i) {
     auto& s = st.snapshots[i];
@@ -2931,7 +3127,7 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
   }
 
   uint32_t logCnt = r.u32();
-  if (!r.checkCount(logCnt, 9u, 131072u)) return failRd(HwStatus::ErrSaveCorrupt);
+  if (!r.checkCount(logCnt, 9u, HW_SAVE_MAX_LOG)) return failRd(HwStatus::ErrSaveCorrupt);
   st.log.resize(logCnt);
   for (uint32_t i = 0; i < logCnt && !r.err; ++i) {
     st.log[i].kind = r.u8();
@@ -2939,12 +3135,67 @@ HwStatus restoreBinary(Book* book, const uint8_t* data, size_t len, Reading** ou
     st.log[i].id = r.u32();
   }
 
+  const size_t expectedLexBytes = (book->lexicon.size() + 7u) / 8u;
+  if (ver >= 2) {
+    uint16_t ioCnt = r.u16();
+    if (!r.checkCount(ioCnt, 2u, book->itemCount)) return failRd(HwStatus::ErrSaveCorrupt);
+    st.itemOrder.resize(ioCnt);
+    for (uint16_t i = 0; i < ioCnt && !r.err; ++i) {
+      uint16_t id = r.u16();
+      if (id >= book->itemCount) return failRd(HwStatus::ErrSaveCorrupt);
+      st.itemOrder[i] = id;
+    }
+    uint16_t lxBytes = r.u16();
+    if (r.err || lxBytes != expectedLexBytes || !r.checkCount(lxBytes, 1u, expectedLexBytes)) {
+      return failRd(HwStatus::ErrSaveCorrupt);
+    }
+    st.lexiconSeen.resize(lxBytes);
+    if (lxBytes) r.copyBytes(st.lexiconSeen.data(), lxBytes);
+    for (uint16_t i = 0; i < tbCnt && !r.err; ++i) {
+      uint16_t mCnt = r.u16();
+      if (!r.checkCount(mCnt, 11u, HW_SAVE_MAX_PAGE_LEX_MARKS)) return failRd(HwStatus::ErrSaveCorrupt);
+      auto& marks = st.turnBackCache[i].lexiconMarks;
+      marks.resize(mCnt);
+      for (uint16_t k = 0; k < mCnt && !r.err; ++k) {
+        marks[k].lexiconId = r.u16();
+        marks[k].startByte = r.u32();
+        marks[k].byteLen = r.u32();
+        uint8_t fe = r.u8();
+        if (fe > 1u || marks[k].lexiconId >= book->lexicon.size()) return failRd(HwStatus::ErrSaveCorrupt);
+        marks[k].firstExposure = fe != 0;
+      }
+    }
+  } else {
+    // S3.11 §6 v1 -> v2 migration:
+    //  1) Rebuild itemOrder deterministically from held items.
+    //  2) Rebuild lexiconSeen from already-published history pages (O(history) via book->nodeLexTerms).
+    //  3) Leave pre-update turnBackCache pages with empty lexiconMarks (no underlines on pre-update pages).
+    st.itemOrder.reserve(book->itemCount);
+    for (uint16_t i = 0; i < st.items.size(); ++i) {
+      if (st.items[i] > 0) st.itemOrder.push_back(i);
+    }
+    st.lexiconSeen.assign(expectedLexBytes, 0);
+    if (!book->lexicon.empty() && !book->nodeLexTerms.empty()) {
+      for (const auto& h : st.history) {
+        if (const auto* nl = book->findNodeLexTerms(h.nodeId)) {
+          for (uint16_t tid : nl->termIds) {
+            if (tid < book->lexicon.size()) bitSet(st.lexiconSeen, tid, true);
+          }
+        }
+      }
+    }
+  }
+
   if (r.err || r.pos != len) return failRd(HwStatus::ErrSaveCorrupt);
   rd->sc.rbFlags = st.flags;
   rd->sc.rbCounters = st.counters;
   rd->sc.rbItems = st.items;
+  rd->sc.rbItemOrder.reserve(book->itemCount);
+  rd->sc.rbItemOrder = st.itemOrder;
+  rd->sc.rbLexiconSeen = st.lexiconSeen;
   rd->sc.rbOnce = st.once;
 
+  // S3.11 §5.5: call ensureSegmentActive ONLY after every validation check has passed!
   HwStatus aseg = book->ensureSegmentActive(st.currentSeg);
   if (aseg != HwStatus::Ok) return failRd(aseg);
 
