@@ -108,7 +108,7 @@ TEST_F(LibraryBuilderTest, SkipsSystemFolderContents) {
 }
 
 TEST(LibraryBookFileTest, RejectsResourceRootsButNotNestedNamesOrSubstrings) {
-  for (const auto* root : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay"}) {
+  for (const auto* root : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay", "hernesway"}) {
     const std::string path = std::string("/") + root;
     EXPECT_FALSE(isLibraryBookFile(path + "/LICENSE.txt")) << path;
     EXPECT_FALSE(isLibraryBookFile(path + "/nested/book.epub")) << path;
@@ -136,8 +136,8 @@ TEST(LibraryBookFileTest, ResourceRootsUseAsciiCaseInsensitiveMatching) {
 
 TEST_F(LibraryBuilderTest, ScansNestedSkippedNamesAndRootSubstringNames) {
   std::vector<std::string> expected = {"/a.epub", "/b.epub"};
-  expected.reserve(expected.size() + 5 * 4);
-  for (const auto* name : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay"}) {
+  expected.reserve(expected.size() + 6 * 4);
+  for (const auto* name : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay", "hernesway"}) {
     expected.push_back(std::string("/books/") + name + "/nested/book.epub");
     expected.push_back(std::string("/") + name + "-books/nested/book.epub");
     expected.push_back(std::string("/books-") + name + "/nested/book.epub");
@@ -206,7 +206,7 @@ TEST_F(LibraryBuilderTest, RootAliasesApplyTheSameResourceExclusions) {
     EXPECT_FALSE(isLibraryBookFile(std::string(alias) + "/books/.hidden/book.epub"));
     fake::add("/books/sleep/book.epub");
     fake::add("/sleep-books/book.epub");
-    for (const auto* name : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay"}) {
+    for (const auto* name : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay", "hernesway"}) {
       const std::string root = std::string("/") + name;
       fake::add(root + "/LICENSE.txt");
       fake::add(root + "/nested/book.epub");
@@ -225,7 +225,7 @@ TEST_F(LibraryBuilderTest, RootAliasesApplyTheSameResourceExclusions) {
     }
     std::sort(actual.begin(), actual.end());
     EXPECT_EQ(actual, (std::vector<std::string>{"/books/sleep/book.epub", "/sleep-books/book.epub"}));
-    for (const auto* name : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay"}) {
+    for (const auto* name : {"fonts", "dictionaries", "plugins", "sleep", "sleep-overlay", "hernesway"}) {
       const std::string root = std::string("/") + name;
       EXPECT_EQ(fake::directoryEntriesByPath[root + "/LICENSE.txt"], 0u);
       EXPECT_EQ(fake::directoryEntriesByPath[root + "/nested"], 0u);

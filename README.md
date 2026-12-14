@@ -19,6 +19,7 @@ CrossPoint project. Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · 
 - **Readings:** a book can hold several readings. With two or more, opening the book lists them; End of Book
   offers "Begin a new reading". Saves live in `/hernesway/readings/<book-id>/` on the SD card. A save that
   can't be restored is kept as `.old` and never deleted.
+- **Cover:** an image beside the book with the same name (`<name>.jpg`), or `cover.jpg`, is its cover on Home.
 - **Menu, Journal, sleep screen and "Last time…":** Home or Back opens a Hernesway menu (Continue reading,
   Journal, Readings, Settings, Library); the device sleeps on a Hernesway screen with the Day and place; after
   8 hours away a short recap from the journal comes first. For testing, an empty file `/hernesway/always-recap`

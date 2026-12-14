@@ -208,6 +208,7 @@ class HerneswayReaderActivity final : public ReaderActivity {
   bool handleLoadFailure() override;
   bool inputOverPage() const override;
   std::string getBookTitle() const override { return title; }
+  std::string getBookThumbBmpPath() const override;
   bool handleFormatInput() override;
   void renderBook() override;
   void applyInitialOrientation() override;

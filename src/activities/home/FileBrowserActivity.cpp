@@ -16,6 +16,7 @@
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "RecentBooksStore.h"
+#include "activities/reader/HerneswayCover.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
@@ -36,6 +37,8 @@ std::string getBookCachePath(const std::string& path) {
     return Epub::findCachePath(path, "/.crosspoint");
   } else if (FsHelpers::hasXtcExtension(path)) {
     prefix = "xtc_";
+  } else if (FsHelpers::hasHwbExtension(path)) {
+    return hernesway_cover::cacheDir(path);  // Hernesway cover thumbnails
   } else {
     return "";
   }

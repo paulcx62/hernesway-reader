@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "ClippingStore.h"
+#include "activities/reader/HerneswayCover.h"
 
 namespace {
 std::string getBookCachePath(const std::string& path) {
@@ -19,6 +20,7 @@ std::string getBookCachePath(const std::string& path) {
   if (FsHelpers::hasXtcExtension(path)) {
     return Xtc(path, "/.crosspoint").getCachePath();
   }
+  if (FsHelpers::hasHwbExtension(path)) return hernesway_cover::cacheDir(path);
   return "";
 }
 }  // namespace
@@ -31,10 +33,12 @@ bool isBookCacheDirectoryName(const char* name) {
   constexpr char EPUB_PREFIX[] = "epub_";
   constexpr char TXT_PREFIX[] = "txt_";
   constexpr char XTC_PREFIX[] = "xtc_";
+  constexpr char HWB_PREFIX[] = "hwb_";  // Hernesway cover thumbnails (fork)
 
   return strncmp(name, EPUB_PREFIX, std::size(EPUB_PREFIX) - 1) == 0 ||
          strncmp(name, TXT_PREFIX, std::size(TXT_PREFIX) - 1) == 0 ||
-         strncmp(name, XTC_PREFIX, std::size(XTC_PREFIX) - 1) == 0;
+         strncmp(name, XTC_PREFIX, std::size(XTC_PREFIX) - 1) == 0 ||
+         strncmp(name, HWB_PREFIX, std::size(HWB_PREFIX) - 1) == 0;
 }
 
 void clearBookCache(const std::string& path) {

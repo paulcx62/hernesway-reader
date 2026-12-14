@@ -24,6 +24,7 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#include "activities/reader/HerneswayCover.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "util/BookProgress.h"
@@ -130,6 +131,8 @@ void HomeActivity::resolveGridCoverPaths() {
         continue;
       }
       book.coverBmpPath = xtc->getThumbBmpPath();
+    } else if (FsHelpers::hasHwbExtension(book.path)) {
+      book.coverBmpPath = hernesway_cover::thumbTemplate(book.path);
     }
   }
 }
@@ -186,6 +189,13 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     if (xtc->load()) {
       showLoadingOnce();
       if (xtc->generateThumbBmp(height)) return;
+    }
+  } else if (FsHelpers::hasHwbExtension(book.path)) {
+    book.coverBmpPath = hernesway_cover::thumbTemplate(book.path);
+    if (Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, height).c_str())) return;
+    if (hernesway_cover::hasImage(book.path)) {
+      showLoadingOnce();
+      if (hernesway_cover::makeThumb(book.path, height)) return;
     }
   }
   gridCoverFailures.push_back(book.path);
@@ -253,6 +263,18 @@ bool HomeActivity::loadRecentCovers(int coverHeight) {
             coverRendered = false;
             requestUpdate();
           }
+        } else if (FsHelpers::hasHwbExtension(book.path)) {
+          const bool hasImage = hernesway_cover::hasImage(book.path);
+          if (hasImage && !showingLoading) {
+            showingLoading = true;
+            popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+          }
+          // The stored path may predate a rename; the book's own path decides.
+          const bool made = hasImage && hernesway_cover::makeThumb(book.path, thumbHeight);
+          book.coverBmpPath = made ? hernesway_cover::thumbTemplate(book.path) : "";
+          RECENT_BOOKS.updateBook(book.path, book.title, book.author, book.coverBmpPath);
+          coverRendered = false;
+          requestUpdate();
         }
       }
     }

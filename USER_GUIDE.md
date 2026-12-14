@@ -744,6 +744,11 @@ sit at the end of the last screen.
   place, time and weather, whatever the sleep-screen setting.
 - **"Last time…":** after 8 hours or more away, or on the first opening after the device was switched off and
   lost the time, a short recap from your journal comes before your page. Any press or tap continues.
+- **Cover:** an image beside the `.hwb` with the same name (`<name>.jpg`, `.jpeg`, `.png` or `.bmp`; JPG or
+  PNG is best) shows as the book's cover on Home; failing that, a `cover.jpg` (or `.png`/`.bmp`) in the same folder is used for every book there. Add
+  the image, then open the book once. To show a changed image, delete the book's `/.crosspoint/hwb_…` folder; **Clear Reading Cache** also works,
+  but it resets reading progress for your other books (Hernesway readings are kept). Files the
+  reader keeps in `/hernesway/` are not listed in the Library.
 - **A book that can't be opened** shows a message and a way back. A reading whose save can't be restored is
   set aside as `rN.hws2.old` (or `.old2`, `.old3`…; never deleted) and leaves the list, and you can begin a new reading.
 

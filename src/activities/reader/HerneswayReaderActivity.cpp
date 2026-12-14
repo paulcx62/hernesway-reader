@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "CrossPointSettings.h"
+#include "HerneswayCover.h"
 #include "HerneswaySleepScreen.h"
 #include "ReaderUtils.h"
 #include "SdCardFontSystem.h"
@@ -660,6 +661,10 @@ void HerneswayReaderActivity::onExit() {
   screens.clear();
   closeCore();
 }
+
+// The cover thumbnail Home makes from the image beside the book (HerneswayCover); Home shows none
+// when there is no image.
+std::string HerneswayReaderActivity::getBookThumbBmpPath() const { return hernesway_cover::thumbTemplate(bookPath); }
 
 void HerneswayReaderActivity::applyInitialOrientation() { renderer.setOrientation(GfxRenderer::Orientation::Portrait); }
 
