@@ -1,5 +1,6 @@
 #include "HerneswayReaderActivity.h"
 
+#include <Bitmap.h>
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <HalClock.h>
@@ -9,7 +10,7 @@
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_system.h>
-#include <hernesway/dev_pubkey.h>
+#include <mbedtls/sha256.h>
 
 #include <algorithm>
 #include <cctype>
@@ -18,6 +19,9 @@
 
 #include "CrossPointSettings.h"
 #include "HerneswayCover.h"
+#include "HerneswayCoverStore.h"
+#include "HerneswayKeys.h"
+#include "HerneswayLand.h"
 #include "HerneswaySleepScreen.h"
 #include "ReaderUtils.h"
 #include "SdCardFontSystem.h"
@@ -31,7 +35,7 @@ using namespace hernesway;
 namespace {
 constexpr const char* TAG = "HWB";
 constexpr const char* READINGS_DIR = "/hernesway/readings";
-// Present on the card: show "Last time…" on every opening of a reading past its first page (for testing).
+// Present on the card (development builds only): show "Last time…" on every opening of a reading past its first page.
 constexpr const char* ALWAYS_RECAP_PATH = "/hernesway/always-recap";
 // The recap's journal summary is at most this many lines.
 constexpr int RECAP_LINES = 3;
@@ -298,11 +302,13 @@ bool HerneswayReaderActivity::openCore() {
   platform.log = &HerneswayReaderActivity::logCb;
 
   HwOpenConfig cfg{};
-  cfg.publicKey32 = HW_DEV_ED25519_PUBKEY;
-  cfg.allowDevSigned = true;  // development firmware: the production key is held by the owner
+  // The keys this build trusts (HerneswayKeys.h): the owner's production keys, and the
+  // development key only in a development build (HERNESWAY_DEV, set in env:x4pro).
+  for (const auto& key : hernesway_keys::TRUSTED) cfg.trustedKeys[cfg.trustedKeyCount++] = key.bytes;
+  cfg.allowDevSigned = hernesway_keys::DEV_BUILD;
+  cfg.enableDiagnostics = hernesway_keys::DEV_BUILD;  // block counts for the per-turn log
   cfg.blockCacheBytes = BLOCK_CACHE_BYTES;
   cfg.verifySegmentChecksums = true;
-  cfg.enableDiagnostics = true;  // block counts for the per-turn log
 
   const uint32_t t0 = millis();
   HwStatus st = HwStatus::ErrInternal;
@@ -317,9 +323,12 @@ bool HerneswayReaderActivity::openCore() {
   onCore([&] { bookInfo(book, &info); });
   bookId = view(info.bookId);
   title = "Hernesway";
-  LOG_INF(TAG, "Opened %s (%s), %u segments, resident %u B, %s, in %u ms", bookId.c_str(),
+  const char* signedBy = info.verifiedKeySlot >= 0 && size_t(info.verifiedKeySlot) < hernesway_keys::TRUSTED.size()
+                             ? hernesway_keys::TRUSTED[info.verifiedKeySlot].name
+                             : "?";
+  LOG_INF(TAG, "Opened %s (%s), %u segments, resident %u B, %s, signed with the %s key, in %u ms", bookId.c_str(),
           view(info.editionLabel).c_str(), info.segmentCount, unsigned(info.residentBytes),
-          info.devSigned ? "dev-signed" : "signed", unsigned(millis() - t0));
+          info.devSigned ? "dev-signed" : "release", signedBy, unsigned(millis() - t0));
   return !bookId.empty();
 }
 
@@ -524,7 +533,7 @@ bool HerneswayReaderActivity::openReading(const uint16_t number) {
     LOG_INF(TAG, "Reading %u at page %u (day %u)", unsigned(number), unsigned(p.pageIndex), p.header.day);
   }
   const bool due = hwreadings::recapDue(trustedtime::trustedNow(), lastRead, takeFirstOpenAfterUntrustedPowerOn()) ||
-                   (openedPage > 0 && Storage.exists(ALWAYS_RECAP_PATH));
+                   (hernesway_keys::DEV_BUILD && openedPage > 0 && Storage.exists(ALWAYS_RECAP_PATH));
   if (due) buildRecap();
   saveProgress();
   return true;
@@ -601,6 +610,7 @@ bool HerneswayReaderActivity::loadBook() {
     closeCore();
     return false;
   }
+  installCover();
   bool ok = loadReadingsIndex();
   if (!ok) {
     closeCore();
@@ -1014,8 +1024,8 @@ int HerneswayReaderActivity::hostRowCount() const {
   return static_cast<int>(screens.back().choiceRows.size());
 }
 
-// Hernesway host strings (here, in the Journal, Pack and Lexicon, the definition card,
-// the can't-open messages, the turning cue and HerneswaySleepScreen) are English and
+// Hernesway host strings (here, in the Journal, Pack, Lexicon and The Land, the definition
+// card, the can't-open messages, the wait cues and HerneswaySleepScreen) are English and
 // not in the i18n tables: the book is English, and fork-only keys would conflict with
 // every upstream sync.
 void HerneswayReaderActivity::layoutHost() {
@@ -1028,6 +1038,9 @@ void HerneswayReaderActivity::layoutHost() {
       return;
     case HostScreen::Lexicon:
       layoutLexicon();
+      return;
+    case HostScreen::Land:
+      hostLaidOut = true;  // drawn by renderLand()
       return;
     default:
       break;
@@ -1075,6 +1088,9 @@ void HerneswayReaderActivity::layoutHost() {
           case ROW_LEXICON:
             label = "Lexicon";
             break;
+          case ROW_LAND:
+            label = "The Land";
+            break;
           case ROW_READINGS:
             label = "Readings";
             break;
@@ -1114,6 +1130,7 @@ void HerneswayReaderActivity::layoutHost() {
     case HostScreen::Journal:
     case HostScreen::Pack:
     case HostScreen::Lexicon:
+    case HostScreen::Land:
       return;
     case HostScreen::EndOfDay:
       heading = endOfDayTitle;
@@ -1216,7 +1233,7 @@ void HerneswayReaderActivity::layoutHost() {
 }
 
 // The menu's rows. Pack appears once the book says the explorer has one (Day 2);
-// Lexicon once a word has been met.
+// The Land once the book says a map has been seen; Lexicon once a word has been met.
 std::vector<HerneswayReaderActivity::RowAction> HerneswayReaderActivity::menuRows() const {
   bool packShown = false;
   uint32_t words = 0;
@@ -1229,6 +1246,7 @@ std::vector<HerneswayReaderActivity::RowAction> HerneswayReaderActivity::menuRow
   }
   std::vector<RowAction> rows = {ROW_CONTINUE, ROW_JOURNAL};
   if (packShown) rows.push_back(ROW_PACK);
+  if (landAvailable()) rows.push_back(ROW_LAND);
   if (words > 0) rows.push_back(ROW_LEXICON);
   rows.push_back(ROW_READINGS);
   rows.push_back(ROW_SETTINGS);
@@ -1481,19 +1499,23 @@ void HerneswayReaderActivity::hostAction(const uint32_t code) {
     case ROW_LEXICON:
       showHost(HostScreen::Lexicon);
       break;
+    case ROW_LAND:
+      openLand();
+      break;
   }
 }
 
 // ---------------------------------------------------------------------------
 // Turns
 
-void HerneswayReaderActivity::drawTurningCue() const {
-  // Drawn over the screen already shown, centred low; the next page replaces it.
-  // A built-in font: Core is reading the SD card on its own task meanwhile, and
+void HerneswayReaderActivity::drawTurningCue() const { drawWaitCue("Turning the page\xE2\x80\xA6"); }
+
+void HerneswayReaderActivity::drawWaitCue(const char* text) const {
+  // Drawn over the screen already shown, centred low; the next screen replaces it.
+  // A built-in font: Core may be reading the SD card on its own task meanwhile, and
   // an SD-card font could need a glyph from the card.
   int top, right, bottom, left;
   renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
-  const char* text = "Turning the page\xE2\x80\xA6";
   const int fontId = NOTOSANS_14_FONT_ID;
   const int w = renderer.getTextWidth(fontId, text, EpdFontFamily::ITALIC);
   const int h = renderer.getLineHeight(fontId);
@@ -1618,6 +1640,7 @@ bool HerneswayReaderActivity::pageTurn(const bool isForward) {
     case HostScreen::Readings:
     case HostScreen::Menu:
     case HostScreen::Unopenable:
+    case HostScreen::Land:
       return false;
   }
 
@@ -1741,6 +1764,15 @@ bool HerneswayReaderActivity::handleFormatInput() {
       case HostScreen::ConfirmNew:
         showHost(HostScreen::Readings);
         break;
+      case HostScreen::Land:
+        if (landQuarter != hernesway_land::WHOLE) {
+          landQuarter = hernesway_land::WHOLE;
+          fullRefreshNext = true;
+        } else {
+          showHost(HostScreen::Menu);
+          highlight = menuIndex(ROW_LAND);
+        }
+        break;
       case HostScreen::Journal:
       case HostScreen::Pack:
       case HostScreen::Lexicon:
@@ -1777,6 +1809,8 @@ bool HerneswayReaderActivity::handleFormatInput() {
       return true;
     }
   }
+
+  if (host == HostScreen::Land) return landInput();
 
   bool choiceScreen = false;
   if (host != HostScreen::None) {
@@ -1887,6 +1921,10 @@ bool HerneswayReaderActivity::handleFormatInput() {
 // Drawing
 
 void HerneswayReaderActivity::renderBook() {
+  if (host == HostScreen::Land) {
+    renderLand();
+    return;
+  }
   const bool hostShown = host != HostScreen::None;
   HwPageView p{};
   const bool paged = isPaged(host);
@@ -1991,4 +2029,226 @@ void HerneswayReaderActivity::renderBook() {
   highlightOnlyRefresh = false;
   // A book that failed to open is not remembered as the book to reopen.
   if (book) markPageRendered();
+}
+
+// ---------------------------------------------------------------------------
+// The book's own images: the cover (S4.9) and The Land (S4.10)
+
+namespace {
+std::string hexOf(const uint8_t* bytes, const size_t n) {
+  static const char* digits = "0123456789abcdef";
+  std::string out;
+  out.reserve(n * 2);
+  for (size_t i = 0; i < n; i++) {
+    out += digits[bytes[i] >> 4];
+    out += digits[bytes[i] & 15];
+  }
+  return out;
+}
+// The book's assets are at most 512 KB (the packer's limit).
+constexpr uint32_t MAX_ASSET_BYTES = 512u * 1024u;
+}  // namespace
+
+// Called between Core calls, on this task (Core reads the book only inside Core calls).
+uint8_t* HerneswayReaderActivity::readCheckedAsset(const HwAssetInfo& asset) {
+  if (!asset.present || asset.length == 0 || asset.length > MAX_ASSET_BYTES) {
+    LOG_ERR(TAG, "A book image (kind %d) is missing or too large (%u B)", int(asset.kind), unsigned(asset.length));
+    return nullptr;
+  }
+  auto* buf = static_cast<uint8_t*>(heap_caps_malloc(asset.length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!buf) {
+    LOG_ERR(TAG, "No memory for a book image of %u B", unsigned(asset.length));
+    return nullptr;
+  }
+  uint8_t sha[32];
+  const bool ok = readBytesCb(this, asset.offset, buf, asset.length) == asset.length &&
+                  mbedtls_sha256(buf, asset.length, sha, 0) == 0 && std::memcmp(sha, asset.sha256, sizeof(sha)) == 0;
+  if (!ok) {
+    LOG_ERR(TAG, "A book image (kind %d) failed its check", int(asset.kind));
+    heap_caps_free(buf);
+    return nullptr;
+  }
+  return buf;
+}
+
+// The book's cover, copied into its cache folder once per change of cover, where
+// Home makes its thumbnails. The bytes written are the bytes checked against the signed SHA-256.
+void HerneswayReaderActivity::installCover() {
+  HwAssetInfo a{};
+  onCore([&] {
+    if (bookAsset(book, HwAssetKind::Cover, &a) != HwStatus::Ok) a.present = false;
+  });
+  if (!a.present || (a.mime != HwAssetMime::ImageJpeg && a.mime != HwAssetMime::ImagePng)) {
+    // No usable cover inside this edition: forget any earlier one, so Home falls back.
+    hernesway_cover::store::forget(bookPath);
+    return;
+  }
+  const std::string sha = hexOf(a.sha256, sizeof(a.sha256));
+  if (hernesway_cover::embedded(bookPath).sha == sha) return;
+  uint8_t* buf = readCheckedAsset(a);
+  if (!buf) return;
+  const bool ok = hernesway_cover::store::install(bookPath, buf, a.length, a.mime == HwAssetMime::ImagePng, sha);
+  heap_caps_free(buf);
+  if (ok) {
+    LOG_INF(TAG, "Cover from the book: %ux%u, %u B, %s", a.width, a.height, unsigned(a.length),
+            sha.substr(0, 12).c_str());
+  }
+}
+
+bool HerneswayReaderActivity::landAvailable() const {
+  if (!reading) return false;
+  bool mara = false;
+  bool silk = false;
+  onCore([&] {
+    if (assetAvailable(reading, HwAssetKind::MapSilk, &silk) != HwStatus::Ok) silk = false;
+    if (assetAvailable(reading, HwAssetKind::MapMara, &mara) != HwStatus::Ok) mara = false;
+  });
+  return mara || silk;
+}
+
+// Opens The Land on the map the reading has: the zoomable map once the book says so, else the first map.
+// The plates are made on first opening (and again only if the map changes).
+void HerneswayReaderActivity::openLand() {
+  bool first = false;
+  bool zoomable = false;
+  HwAssetInfo a{};
+  onCore([&] {
+    if (assetAvailable(reading, HwAssetKind::MapSilk, &zoomable) != HwStatus::Ok) zoomable = false;
+    if (assetAvailable(reading, HwAssetKind::MapMara, &first) != HwStatus::Ok) first = false;
+    if (bookAsset(book, zoomable ? HwAssetKind::MapSilk : HwAssetKind::MapMara, &a) != HwStatus::Ok) a.present = false;
+  });
+  landSilk = zoomable;
+  landQuarter = hernesway_land::WHOLE;
+  landReady = false;
+  if ((zoomable || first) && a.present && a.mime == HwAssetMime::ImagePng) {
+    landShaPrefix = hexOf(a.sha256, sizeof(a.sha256)).substr(0, 12);
+    const char* name = zoomable ? "silk" : "mara";
+    landReady = hernesway_land::platesExist(bookPath, name, landShaPrefix, zoomable);
+    if (!landReady) {
+      // Making the plates takes a second or two the first time: say so, and drop
+      // presses made meanwhile.
+      drawWaitCue("Unfolding the map\xE2\x80\xA6");
+      uint8_t* buf = readCheckedAsset(a);
+      if (buf) {
+        landReady =
+            hernesway_land::makePlates(bookPath, name, landShaPrefix, zoomable, buf, a.length, a.width, a.height);
+        heap_caps_free(buf);
+      }
+      inputGuard = true;
+    }
+  }
+  showHost(HostScreen::Land);
+  hostLaidOut = true;
+}
+
+// The Land's input. Whole silk map: a tap on a quarter, or Confirm (the north-west), looks closer.
+// A quarter: Next and Prev step round the quarters; a tap or Confirm shows the whole map. Back is
+// handled with the other screens (a quarter goes back to the whole map, the whole map to the menu).
+bool HerneswayReaderActivity::landInput() {
+  using Btn = MappedInputManager::Button;
+  const auto front = ReaderUtils::getFrontPageTurnButtons(mappedInput);
+  const bool next = mappedInput.wasReleased(Btn::PageForward) || mappedInput.wasReleased(front.next);
+  const bool prev = mappedInput.wasReleased(Btn::PageBack) || mappedInput.wasReleased(front.previous);
+  const bool confirm = mappedInput.wasReleased(Btn::Confirm);
+  int tx = 0;
+  int ty = 0;
+  const bool tapped = mappedInput.wasScreenTapped(tx, ty);
+  if (!landReady || !landSilk) return inputActive();  // nothing to do here but go Back
+
+  int to = landQuarter;
+  if (landQuarter == hernesway_land::WHOLE) {
+    if (tapped && tx >= landX && tx < landX + landW && ty >= landY && ty < landY + landH) {
+      const bool east = tx >= landX + landW / 2;
+      const bool south = ty >= landY + landH / 2;
+      to = south ? (east ? hernesway_land::SOUTH_EAST : hernesway_land::SOUTH_WEST)
+                 : (east ? hernesway_land::NORTH_EAST : hernesway_land::NORTH_WEST);
+    } else if (confirm) {
+      to = hernesway_land::NORTH_WEST;
+    }
+  } else if (tapped || confirm) {
+    to = hernesway_land::WHOLE;
+  } else if (next) {
+    to = (landQuarter + 1) % 4;
+  } else if (prev) {
+    to = (landQuarter + 3) % 4;
+  }
+  if (to != landQuarter) {
+    RenderLock lock(*this);
+    landQuarter = to;
+    fullRefreshNext = true;
+    requestUpdate();
+    return true;
+  }
+  return inputActive();
+}
+
+void HerneswayReaderActivity::renderLand() {
+  const int fontId = SETTINGS.getReaderFontId();
+  const int lineHeight = renderer.getLineHeight(fontId, SETTINGS.getReaderLineCompression());
+  const int smallLine = renderer.getLineHeight(SMALL_FONT_ID);
+  int top, right, bottom, left;
+  renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+  const int margin = SETTINGS.screenMargin;
+  const int x0 = left + margin;
+  const int x1 = renderer.getScreenWidth() - right - margin;
+  const int y0 = top + margin;
+  const int yFoot = renderer.getScreenHeight() - bottom - smallLine;
+
+  std::string heading = "The Land";
+  if (landQuarter != hernesway_land::WHOLE)
+    heading += std::string(" \xC2\xB7 ") + hernesway_land::quarterName(landQuarter);
+  std::string foot;
+  if (landReady && landSilk) {
+    foot = landQuarter == hernesway_land::WHOLE ? "Tap a corner to look closer"
+                                                : "Next and Prev move round \xC2\xB7 tap to see it whole";
+  }
+  if (renderer.isSdCardFont(fontId)) renderer.ensureSdCardFontReady(fontId, heading.c_str(), STYLE_MASK);
+
+  renderer.clearScreen();
+  renderer.drawText(fontId, x0, y0, heading.c_str(), true, EpdFontFamily::BOLD);
+  const int ruleY = y0 + lineHeight + lineHeight / 4;
+  renderer.drawLine(x0, ruleY, x1, ruleY);
+
+  // The map fills the width between the viewable edges, below the rule and above the foot line.
+  const int mapTop = ruleY + lineHeight / 2;
+  const int maxW = renderer.getScreenWidth() - left - right;
+  const int maxH = (foot.empty() ? renderer.getScreenHeight() - bottom : yFoot - smallLine / 2) - mapTop;
+  bool drawn = false;
+  if (landReady) {
+    HalFile f;
+    const std::string path =
+        hernesway_land::platePath(bookPath, landSilk ? "silk" : "mara", landShaPrefix, landQuarter);
+    if (Storage.openFileForRead(TAG, path, f)) {
+      Bitmap bmp(f);
+      if (bmp.parseHeaders() == BmpReaderError::Ok) {
+        // Fit the plate to the space, keeping its shape, centred across.
+        const int bw = std::max(1, bmp.getWidth());
+        const int bh = std::max(1, bmp.getHeight());
+        int w = std::min(maxW, bw);
+        int h = bh * w / bw;
+        if (h > maxH) {
+          h = maxH;
+          w = bw * h / bh;
+        }
+        const int x = left + (maxW - w) / 2;
+        drawn = renderer.drawBitmap(bmp, x, mapTop, w, h);
+        landX = static_cast<int16_t>(x);
+        landY = static_cast<int16_t>(mapTop);
+        landW = static_cast<int16_t>(w);
+        landH = static_cast<int16_t>(h);
+      }
+      f.close();
+    }
+  }
+  if (!drawn) {
+    renderer.drawText(fontId, x0, mapTop + lineHeight, "The map can\xE2\x80\x99t be shown just now.", true,
+                      EpdFontFamily::ITALIC);
+    foot.clear();
+  }
+  if (!foot.empty()) renderer.drawCenteredText(SMALL_FONT_ID, yFoot, foot.c_str());
+
+  // An image always gets a full refresh.
+  renderer.displayBuffer(HalDisplay::FULL_REFRESH);
+  fullRefreshNext = false;
+  highlightOnlyRefresh = false;
 }

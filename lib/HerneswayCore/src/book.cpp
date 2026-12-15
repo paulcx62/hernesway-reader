@@ -281,6 +281,13 @@ const detail::SegmentDirEntry* Book::findSegDir(uint16_t segId) const {
   return nullptr;
 }
 
+const detail::AssetDirEntry* Book::findAsset(HwAssetKind kind) const {
+  for (const auto& a : assets) {
+    if (a.kind == kind) return &a;
+  }
+  return nullptr;
+}
+
 /* ========================================================================= *
  *  Segment Index Loading & Preloading                                       *
  * ========================================================================= */
@@ -1103,8 +1110,26 @@ HwStatus Book::getSharedSpan(uint32_t spId, const detail::Span** outSpan) {
  * ========================================================================= */
 
 HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book** outBook) {
-  if (!outBook || !platform.readBytes || !config.publicKey32) return HwStatus::ErrInvalidArg;
+  if (!outBook || !platform.readBytes) return HwStatus::ErrInvalidArg;
   *outBook = nullptr;
+
+  // Resolve host-supplied trusted Ed25519 key list (S3.14)
+  if (config.trustedKeyCount > HW_MAX_TRUSTED_KEYS) return HwStatus::ErrInvalidArg;
+  const uint8_t* keys[HW_MAX_TRUSTED_KEYS] = {};
+  uint32_t keyCount = 0;
+  if (config.trustedKeyCount > 0) {
+    for (uint32_t i = 0; i < config.trustedKeyCount; ++i) {
+      if (!config.trustedKeys[i]) return HwStatus::ErrInvalidArg;
+      keys[i] = config.trustedKeys[i];
+    }
+    keyCount = config.trustedKeyCount;
+  } else if (config.publicKey32 != nullptr) {
+    keys[0] = config.publicKey32;
+    keyCount = 1;
+  } else {
+    // Empty trusted-key list refuses every book cleanly
+    return HwStatus::ErrBadSignature;
+  }
 
   uint8_t header64[64];
   if (!readExact(platform, 0, header64, 64)) return HwStatus::ErrIo;
@@ -1145,33 +1170,38 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
   book->devSigned = isDevSigned;
   std::memcpy(book->editionDigest, header64 + 32, 32);
 
-  detail::HeapScope scope(&book->heap);
-  auto failBook = [&](HwStatus s) -> HwStatus {
-    closeBook(book);
-    return s;
-  };
+  auto loadBody = [&]() -> HwStatus {
+    detail::HeapScope scope(&book->heap);
 
-  book->workScratch = detail::hwNew<Book::WorkScratch>(&book->heap);
-  if (!book->workScratch) return failBook(HwStatus::ErrOutOfMemory);
+    book->workScratch = detail::hwNew<Book::WorkScratch>(&book->heap);
+    if (!book->workScratch) return HwStatus::ErrOutOfMemory;
 
-  // Read Manifest + Ed25519 signature (using book->heap!)
-  detail::HwVec<uint8_t> manifestBuf(manifestLen);
-  uint8_t sig64[64];
-  if (!readExact(platform, manifestOffset, manifestBuf.data(), manifestLen) ||
-      !readExact(platform, sigOffset, sig64, 64)) {
-    return failBook(HwStatus::ErrIo);
-  }
-
-  // Verify Ed25519 signature over domain || header64 || manifest
-  {
-    detail::HwVec<uint8_t> sigMsg(17 + 64 + manifestLen);
-    std::memcpy(sigMsg.data(), SIG_DOMAIN, 17);
-    std::memcpy(sigMsg.data() + 17, header64, 64);
-    std::memcpy(sigMsg.data() + 17 + 64, manifestBuf.data(), manifestLen);
-    if (!detail::ed25519Verify(sigMsg.data(), sigMsg.size(), sig64, config.publicKey32, &book->workScratch->ed25519)) {
-      return failBook(HwStatus::ErrBadSignature);
+    // Read Manifest + Ed25519 signature (using book->heap!)
+    detail::HwVec<uint8_t> manifestBuf(manifestLen);
+    uint8_t sig64[64];
+    if (!readExact(platform, manifestOffset, manifestBuf.data(), manifestLen) ||
+        !readExact(platform, sigOffset, sig64, 64)) {
+      return HwStatus::ErrIo;
     }
-  }
+
+    // Verify Ed25519 signature over domain || header64 || manifest against any trusted key
+    {
+      detail::HwVec<uint8_t> sigMsg(17 + 64 + manifestLen);
+      std::memcpy(sigMsg.data(), SIG_DOMAIN, 17);
+      std::memcpy(sigMsg.data() + 17, header64, 64);
+      std::memcpy(sigMsg.data() + 17 + 64, manifestBuf.data(), manifestLen);
+      int8_t matchedSlot = -1;
+      for (uint32_t slot = 0; slot < keyCount; ++slot) {
+        if (detail::ed25519Verify(sigMsg.data(), sigMsg.size(), sig64, keys[slot], &book->workScratch->ed25519)) {
+          matchedSlot = int8_t(slot);
+          break;
+        }
+      }
+      if (matchedSlot < 0) return HwStatus::ErrBadSignature;
+      book->verifiedKeySlot = matchedSlot;
+    }
+
+    auto failBook = [](HwStatus s) -> HwStatus { return s; };
 
   // Parse Manifest
   detail::BinReader mr{manifestBuf.data(), manifestBuf.size(), 0, false};
@@ -1242,6 +1272,129 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
     for (uint16_t i = 0; i < compatCnt && !mr.err; ++i) {
       mr.copyBytes(book->compatDigests[i].bytes, 32);
     }
+  }
+
+  // S3.12 + S3.13: Optional signed Asset Directory (backwards-compatible with Core 0.3)
+  static constexpr uint16_t HWB2_FLAG_HAS_ASSETS = 1u << 2;
+  static constexpr uint32_t HWB2_MAX_ASSET_BYTES = 512u * 1024u;
+  if ((flags & HWB2_FLAG_HAS_ASSETS) != 0) {
+    uint16_t assetCnt = mr.u16();
+    if (!mr.checkCount(assetCnt, 51u, 32u)) return failBook(HwStatus::ErrCorruptHeader);
+    uint32_t seenKinds = 0;
+    book->assets.resize(assetCnt);
+    for (uint16_t i = 0; i < assetCnt && !mr.err; ++i) {
+      auto& a = book->assets[i];
+      uint8_t kindByte = mr.u8();
+      if (kindByte < uint8_t(HwAssetKind::Cover) || kindByte > uint8_t(HwAssetKind::MapSilk)) {
+        return failBook(HwStatus::ErrCorruptHeader);
+      }
+      uint32_t kindBit = 1u << kindByte;
+      if ((seenKinds & kindBit) != 0) return failBook(HwStatus::ErrCorruptHeader);
+      seenKinds |= kindBit;
+      a.kind = static_cast<HwAssetKind>(kindByte);
+
+      uint8_t mimeByte = mr.u8();
+      if (mimeByte != uint8_t(HwAssetMime::ImageJpeg) && mimeByte != uint8_t(HwAssetMime::ImagePng)) {
+        return failBook(HwStatus::ErrCorruptHeader);
+      }
+      a.mime = static_cast<HwAssetMime>(mimeByte);
+
+      a.width = mr.u16();
+      a.height = mr.u16();
+      if (a.width == 0 || a.height == 0 || a.width > 1200u || a.height > 1600u) {
+        return failBook(HwStatus::ErrCorruptHeader);
+      }
+
+      a.fileOffset = mr.u64();
+      a.length = mr.u32();
+      mr.copyBytes(a.sha256, 32);
+      if (mr.err) return failBook(HwStatus::ErrCorruptHeader);
+
+      if (a.length == 0 || a.length > HWB2_MAX_ASSET_BYTES ||
+          a.fileOffset < residentOffset + uint64_t(residentPackedLen) ||
+          a.fileOffset > UINT64_MAX - uint64_t(a.length)) {
+        return failBook(HwStatus::ErrCorruptHeader);
+      }
+      uint64_t aEnd = a.fileOffset + uint64_t(a.length);
+      for (const auto& s : book->segments) {
+        if (a.fileOffset < s.fileOffset + uint64_t(s.packedLen) && aEnd > s.fileOffset) {
+          return failBook(HwStatus::ErrCorruptHeader);
+        }
+      }
+      // Verify end-of-asset is within EOF without reading or decoding the image
+      uint8_t eofProbe = 0;
+      if (!readExact(platform, aEnd - 1u, &eofProbe, 1u)) {
+        return failBook(HwStatus::ErrCorruptHeader);
+      }
+
+      // S3.13: optional inline availability condition (outside story digest)
+      uint8_t condMode = mr.u8();
+      if (condMode == 0) {
+        // Always available
+      } else if (condMode == 1) {
+        uint16_t instCnt = mr.u16();
+        uint16_t byteLen = mr.u16();
+        if (mr.err || instCnt == 0 || instCnt > 64u || instCnt > book->limitProgLen ||
+            byteLen == 0 || byteLen > 1024u || byteLen > mr.rem()) {
+          return failBook(HwStatus::ErrCorruptHeader);
+        }
+        detail::BinReader cr{manifestBuf.data() + mr.pos, byteLen, 0, false};
+        mr.skip(byteLen);
+        a.condOps.resize(instCnt);
+        int32_t sp = 0;
+        for (uint16_t k = 0; k < instCnt && !cr.err; ++k) {
+          uint8_t opByte = cr.u8();
+          if (opByte > uint8_t(detail::Op::ClockWindow)) {
+            return failBook(HwStatus::ErrCorruptHeader);
+          }
+          detail::Instruction ins{};
+          ins.op = static_cast<detail::Op>(opByte);
+          switch (ins.op) {
+            case detail::Op::Flag:
+            case detail::Op::Counter:
+            case detail::Op::Item:
+              ins.a = int32_t(cr.varu());
+              sp += 1;
+              break;
+            case detail::Op::Constant:
+              ins.a = cr.vars();
+              sp += 1;
+              break;
+            case detail::Op::Day:
+            case detail::Op::Clock:
+            case detail::Op::Place:
+              sp += 1;
+              break;
+            case detail::Op::Once:
+              ins.a = int32_t(cr.u8());
+              ins.b = int32_t(cr.varu());
+              sp += 1;
+              break;
+            case detail::Op::Not:
+              if (sp < 1) return failBook(HwStatus::ErrCorruptHeader);
+              break;
+            case detail::Op::DayWindow:
+            case detail::Op::ClockWindow:
+              ins.a = cr.vars();
+              ins.b = cr.vars();
+              sp += 1;
+              break;
+            default:
+              if (sp < 2) return failBook(HwStatus::ErrCorruptHeader);
+              sp -= 1;
+              break;
+          }
+          if (sp <= 0 || sp > 32) return failBook(HwStatus::ErrCorruptHeader);
+          a.condOps[k] = ins;
+        }
+        if (cr.err || cr.pos != cr.len || sp != 1) {
+          return failBook(HwStatus::ErrCorruptHeader);
+        }
+      } else {
+        return failBook(HwStatus::ErrCorruptHeader);
+      }
+    }
+    if (mr.pos != mr.len) return failBook(HwStatus::ErrCorruptHeader);
   }
   if (mr.err) return failBook(HwStatus::ErrCorruptHeader);
   manifestBuf.clear();
@@ -1458,8 +1611,35 @@ HwStatus openBook(const HwPlatform& platform, const HwOpenConfig& config, Book**
 
   if (rr.err) return failBook(HwStatus::ErrCorruptHeader);
 
+  // S3.13: Validate asset condition operand IDs against loaded Resident Set bounds
+  for (const auto& a : book->assets) {
+    for (const auto& ins : a.condOps) {
+      if (ins.op == detail::Op::Flag) {
+        if (ins.a < 0 || uint32_t(ins.a) >= book->flagCount) return failBook(HwStatus::ErrCorruptHeader);
+      } else if (ins.op == detail::Op::Counter) {
+        if (ins.a < 0 || uint32_t(ins.a) >= book->persistentCount) return failBook(HwStatus::ErrCorruptHeader);
+      } else if (ins.op == detail::Op::Item) {
+        if (ins.a < 0 || uint32_t(ins.a) >= book->itemCount) return failBook(HwStatus::ErrCorruptHeader);
+      } else if (ins.op == detail::Op::Once) {
+        if (ins.a < 0 || uint32_t(ins.a) >= book->onceBankCount ||
+            ins.b < 0 || uint32_t(ins.b) >= book->onceBankLengths[uint32_t(ins.a)]) {
+          return failBook(HwStatus::ErrCorruptHeader);
+        }
+      }
+    }
+  }
+
   if (config.enableDiagnostics) {
     book->diag.peakArenaBytes = book->heap.peakBytes > 0 ? uint32_t(book->heap.peakBytes) : residentRawLen;
+  }
+
+    return HwStatus::Ok;
+  };
+
+  HwStatus loadSt = loadBody();
+  if (loadSt != HwStatus::Ok) {
+    closeBook(book);
+    return loadSt;
   }
 
   *outBook = book;
@@ -1486,6 +1666,49 @@ HwStatus bookInfo(const Book* book, HwBookInfo* outInfo) {
   outInfo->handoffCount = uint16_t(book->handoffs.size());
   outInfo->residentBytes = book->residentRawBytes;
   outInfo->devSigned = book->devSigned;
+  outInfo->verifiedKeySlot = book->verifiedKeySlot;
+  return HwStatus::Ok;
+}
+
+HwStatus bookAsset(const Book* book, HwAssetKind kind, HwAssetInfo* outInfo) {
+  if (!book || !outInfo) return HwStatus::ErrInvalidArg;
+  *outInfo = HwAssetInfo{};
+  outInfo->kind = kind;
+  const auto* a = book->findAsset(kind);
+  if (!a) {
+    outInfo->present = false;
+    return HwStatus::Ok;
+  }
+  outInfo->present = true;
+  outInfo->kind = a->kind;
+  outInfo->mime = a->mime;
+  outInfo->width = a->width;
+  outInfo->height = a->height;
+  outInfo->offset = a->fileOffset;
+  outInfo->length = a->length;
+  std::memcpy(outInfo->sha256, a->sha256, 32);
+  return HwStatus::Ok;
+}
+
+HwStatus verifyAssetSha256(const Book* book, HwAssetKind kind) {
+  if (!book || !book->workScratch) return HwStatus::ErrInvalidArg;
+  const auto* a = book->findAsset(kind);
+  if (!a) return HwStatus::ErrInvalidArg;
+  detail::Sha256 sha;
+  sha.init();
+  uint8_t* chunk = book->workScratch->ioChunk;
+  uint64_t rem = a->length;
+  uint64_t off = a->fileOffset;
+  while (rem > 0) {
+    size_t n = rem > sizeof(book->workScratch->ioChunk) ? sizeof(book->workScratch->ioChunk) : size_t(rem);
+    if (!readExact(book->platform, off, chunk, n)) return HwStatus::ErrIo;
+    sha.update(chunk, n);
+    off += n;
+    rem -= n;
+  }
+  uint8_t got[32];
+  sha.finish(got);
+  if (std::memcmp(got, a->sha256, 32) != 0) return HwStatus::ErrBadChecksum;
   return HwStatus::Ok;
 }
 

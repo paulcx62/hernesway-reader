@@ -737,11 +737,15 @@ sit at the end of the last screen.
   highlighted). Choose one to carry on, or "Begin a new reading". End of Book offers "Begin a new reading" or
   Library. Your progress is saved as you read, in `/hernesway/readings/<book-id>/`.
 - **Menu:** Home (on its default setting) or Back opens the Hernesway menu: Continue reading, Journal, Pack
-  (once the story gives you one), Lexicon (once you have met a word), Readings, Settings (the reader's text
-  settings) and Library. Back goes up one level, and from the menu returns to your page. **Library** is
+  (once the story gives you one), The Land (once the story has shown you a map), Lexicon (once you have met a
+  word), Readings, Settings (the reader's text settings) and Library. Back goes up one level, and from the menu returns to your page. **Library** is
   the way out of the book; reopening it returns you to the same screen.
 - **Journal:** the journal so far, by Day, newest Day first. Next and Prev page through it.
 - **Pack:** what you carry, in the book's own words, and your coin in words, never as a number.
+- **The Land:** the map you have. A map that can be zoomed shows "Tap a corner to look closer": tap a quarter
+  (or press Confirm for the top left) to see it at full size, Next and Prev to move round the quarters, and tap,
+  Confirm or Back to see the whole map again. Back from the whole map returns to the menu. The first opening
+  takes a moment while the map is prepared.
 - **Lexicon:** the first time a less familiar word appears, it has a dotted underline; tap it to see a short
   definition, and tap anywhere or press a button to close it. The Lexicon in the menu lists the words you have
   met so far, with their definitions.
@@ -749,11 +753,15 @@ sit at the end of the last screen.
   place, time and weather, whatever the sleep-screen setting.
 - **"Last time…":** after 8 hours or more away, or on the first opening after the device was switched off and
   lost the time, a short recap from your journal comes before your page. Any press or tap continues.
-- **Cover:** an image beside the `.hwb` with the same name (`<name>.jpg`, `.jpeg`, `.png` or `.bmp`; JPG or
-  PNG is best) shows as the book's cover on Home; failing that, a `cover.jpg` (or `.png`/`.bmp`) in the same folder is used for every book there. Add
-  the image, then open the book once. To show a changed image, delete the book's `/.crosspoint/hwb_…` folder; **Clear Reading Cache** also works,
-  but it resets reading progress for your other books (Hernesway readings are kept). Files the
-  reader keeps in `/hernesway/` are not listed in the Library.
+- **Cover:** a book's own cover shows on Home once you have opened the book; a changed cover inside the book
+  appears after its next opening. A book without one uses an image beside the `.hwb` with the same name
+  (`<name>.jpg`, `.jpeg`, `.png` or `.bmp`; JPG or PNG is best), or failing that a `cover.jpg` (or
+  `.png`/`.bmp`) in the same folder for every book there: add the image, then open the book once. To show a
+  changed image *beside* the book, delete the book's `/.crosspoint/hwb_…` folder; **Clear Reading Cache** also
+  works, but it resets reading progress for your other books (Hernesway readings are kept). Either way the
+  book's own cover is copied again the next time you open the book, and its maps the next time you open
+  The Land. Files the reader keeps in
+  `/hernesway/` are not listed in the Library.
 - **A book that can't be opened** shows a message and a way back. A reading whose save is damaged is
   set aside as `rN.hws2.old` (or `.old2`, `.old3`…; never deleted) and leaves the list, and you can begin a new reading.
   If the save could not be read for another reason (for example, the card), it stays where it is: restart and try again.

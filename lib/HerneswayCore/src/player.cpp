@@ -2703,6 +2703,102 @@ HwStatus lexiconEntry(const Book* book, uint16_t termId, HwLexiconEntryView* out
 }
 
 /* ========================================================================= *
+ *  Embedded Book Asset Availability API (S3.13, zero heap allocation)       *
+ * ========================================================================= */
+
+HwStatus assetAvailable(const Reading* reading, HwAssetKind kind, bool* outAvailable) {
+  if (!reading || !outAvailable) return HwStatus::ErrInvalidArg;
+  *outAvailable = false;
+  const Book* b = reading->book;
+  const detail::AssetDirEntry* a = b->findAsset(kind);
+  if (!a) return HwStatus::Ok;
+  if (a->condOps.empty()) {
+    *outAvailable = true;
+    return HwStatus::Ok;
+  }
+
+  // Evaluate inline RPN condition bytecode against the reading's furthest state (`reading->st`),
+  // unaffected by turnBack(), using a fixed 32-slot stack (128 B, zero heap allocations).
+  const auto& st = reading->st;
+  int32_t stk[32];
+  uint32_t sp = 0;
+  for (const auto& ins : a->condOps) {
+    switch (ins.op) {
+      case detail::Op::Flag:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = bitHas(st.flags, uint32_t(ins.a)) ? 1 : 0;
+        break;
+      case detail::Op::Counter:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = (uint32_t(ins.a) < st.counters.size()) ? st.counters[uint32_t(ins.a)] : 0;
+        break;
+      case detail::Op::Item:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = (uint32_t(ins.a) < st.items.size()) ? int32_t(st.items[uint32_t(ins.a)]) : 0;
+        break;
+      case detail::Op::Constant:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = ins.a;
+        break;
+      case detail::Op::Day:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = (b->layoutDay < st.counters.size()) ? st.counters[b->layoutDay] : 0;
+        break;
+      case detail::Op::Clock:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = (b->layoutClock < st.counters.size()) ? st.counters[b->layoutClock] : 0;
+        break;
+      case detail::Op::Place:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = (b->layoutPlace < st.counters.size()) ? st.counters[b->layoutPlace] : 0;
+        break;
+      case detail::Op::Once:
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        stk[sp++] = (uint32_t(ins.a) < st.once.size() && bitHas(st.once[uint32_t(ins.a)], uint32_t(ins.b))) ? 1 : 0;
+        break;
+      case detail::Op::Not:
+        if (sp < 1u) return HwStatus::ErrStackError;
+        stk[sp - 1u] = (stk[sp - 1u] == 0) ? 1 : 0;
+        break;
+      case detail::Op::DayWindow: {
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        int32_t v = (b->layoutDay < st.counters.size()) ? st.counters[b->layoutDay] : 0;
+        stk[sp++] = (v >= ins.a && v < ins.b) ? 1 : 0;
+        break;
+      }
+      case detail::Op::ClockWindow: {
+        if (sp >= 32u) return HwStatus::ErrStackError;
+        int32_t v = (b->layoutClock < st.counters.size()) ? st.counters[b->layoutClock] : 0;
+        stk[sp++] = (v >= ins.a && v < ins.b) ? 1 : 0;
+        break;
+      }
+      default: {
+        if (sp < 2u) return HwStatus::ErrStackError;
+        int32_t r = stk[--sp];
+        int32_t l = stk[--sp];
+        int32_t res = 0;
+        switch (ins.op) {
+          case detail::Op::Eq:  res = (l == r) ? 1 : 0; break;
+          case detail::Op::Ne:  res = (l != r) ? 1 : 0; break;
+          case detail::Op::Lt:  res = (l < r) ? 1 : 0; break;
+          case detail::Op::Le:  res = (l <= r) ? 1 : 0; break;
+          case detail::Op::Gt:  res = (l > r) ? 1 : 0; break;
+          case detail::Op::Ge:  res = (l >= r) ? 1 : 0; break;
+          case detail::Op::And: res = (l != 0 && r != 0) ? 1 : 0; break;
+          case detail::Op::Or:  res = (l != 0 || r != 0) ? 1 : 0; break;
+          default: return HwStatus::ErrInternal;
+        }
+        stk[sp++] = res;
+        break;
+      }
+    }
+  }
+  if (sp != 1u) return HwStatus::ErrStackError;
+  *outAvailable = (stk[0] != 0);
+  return HwStatus::Ok;
+}
+
+/* ========================================================================= *
  *  Save v2 Binary (HWS2)                                                    *
  * ========================================================================= */
 

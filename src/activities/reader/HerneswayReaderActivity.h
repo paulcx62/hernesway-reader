@@ -123,6 +123,7 @@ class HerneswayReaderActivity final : public ReaderActivity {
     Journal,
     Pack,
     Lexicon,
+    Land,
     Recap,
     Unopenable
   };
@@ -139,6 +140,7 @@ class HerneswayReaderActivity final : public ReaderActivity {
     ROW_SETTINGS,
     ROW_PACK,
     ROW_LEXICON,
+    ROW_LAND,
   };
   static uint32_t rowCode(RowAction action, uint16_t arg = 0) { return (uint32_t(action) << 16) | arg; }
   static bool isOverlay(HostScreen s) {
@@ -159,6 +161,27 @@ class HerneswayReaderActivity final : public ReaderActivity {
   std::string unopenableText;
   // A lexicon definition shown over the page after a tap on its word; -1 when none.
   int lexiconCard = -1;
+
+  // The Land (S4.10): which map is shown, and the quarter being looked at
+  // (hernesway_land::WHOLE for the whole map). Only the silk map zooms.
+  bool landSilk = false;
+  bool landReady = false;
+  int landQuarter = -1;
+  std::string landShaPrefix;
+  // Where the map was drawn, for taps on a quarter.
+  int16_t landX = 0;
+  int16_t landY = 0;
+  int16_t landW = 0;
+  int16_t landH = 0;
+  bool landAvailable() const;
+  void openLand();
+  bool landInput();
+  void renderLand();
+  // Reads an asset into a PSRAM buffer (heap_caps_free it) and checks it against its
+  // signed SHA-256; nullptr if it can't be read or doesn't match.
+  uint8_t* readCheckedAsset(const hernesway::HwAssetInfo& asset);
+  // Copies the book's own cover into its cache folder for Home (S4.9).
+  void installCover();
 
   // The book's readings; the open one is readingNumber (0 while choosing).
   hwreadings::Index readings;
@@ -206,6 +229,7 @@ class HerneswayReaderActivity final : public ReaderActivity {
   void closeCurrentReading();
   void saveProgress();
   void drawTurningCue() const;
+  void drawWaitCue(const char* text) const;
   bool inputActive() const;
   void showHost(HostScreen screen);
   void toggleMenu();

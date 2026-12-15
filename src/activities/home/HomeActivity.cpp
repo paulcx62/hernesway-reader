@@ -104,8 +104,15 @@ void HomeActivity::fillCoverGridFromLibrary() {
 // return to Home.
 static std::vector<std::string> gridCoverFailures;
 
+// A Hernesway book's key also names its thumbnail, which changes when the reader
+// copies the book's own cover in: a book whose cover appears later is tried again.
+static std::string gridCoverKey(const std::string& path) {
+  return FsHelpers::hasHwbExtension(path) ? path + "|" + hernesway_cover::thumbTemplate(path) : path;
+}
+
 static bool gridCoverFailed(const std::string& path) {
-  return std::find(gridCoverFailures.begin(), gridCoverFailures.end(), path) != gridCoverFailures.end();
+  const std::string key = gridCoverKey(path);
+  return std::find(gridCoverFailures.begin(), gridCoverFailures.end(), key) != gridCoverFailures.end();
 }
 
 void HomeActivity::resolveGridCoverPaths() {
@@ -166,7 +173,7 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
     const bool isTextBook = Txt::isTxtOrMd(book.path);
     const auto companionCover = isTextBook ? Txt::findCompanionCoverImage(book.path) : std::string();
     if (isTextBook && companionCover.empty()) {
-      gridCoverFailures.push_back(book.path);
+      gridCoverFailures.push_back(gridCoverKey(book.path));
       book.coverBmpPath.clear();
       return;
     }
@@ -198,7 +205,7 @@ void HomeActivity::loadGridCover(RecentBook& book, int height, bool& showingLoad
       if (hernesway_cover::makeThumb(book.path, height)) return;
     }
   }
-  gridCoverFailures.push_back(book.path);
+  gridCoverFailures.push_back(gridCoverKey(book.path));
   book.coverBmpPath.clear();
 }
 

@@ -48,6 +48,17 @@ struct CompatDigest {
   uint8_t bytes[32] = {};
 };
 
+struct AssetDirEntry {
+  HwAssetKind        kind       = HwAssetKind::Cover;
+  HwAssetMime        mime       = HwAssetMime::None;
+  uint16_t           width      = 0;
+  uint16_t           height     = 0;
+  uint64_t           fileOffset = 0;
+  uint32_t           length     = 0;
+  uint8_t            sha256[32] = {};
+  HwVec<Instruction> condOps; // empty => always available
+};
+
 struct SegmentDirEntry {
   uint16_t segId = 0;
   uint64_t fileOffset = 0;
@@ -280,6 +291,7 @@ class Book : public BookHeapHolder {
   uint8_t       editionDigest[32] = {};
   detail::HwVec<detail::CompatDigest> compatDigests;
   bool          devSigned = false;
+  int8_t        verifiedKeySlot = -1;
   uint32_t      limitProgLen = 0, limitStack = 0, limitTransitions = 0, limitReturnDepth = 0, limitOutputBytes = 0;
   detail::Target startTarget;
   uint32_t      residentRawBytes = 0;
@@ -287,6 +299,7 @@ class Book : public BookHeapHolder {
   detail::HwVec<detail::SegmentDirEntry> segments;
   detail::HwVec<detail::HandoffEntry>    handoffs;
   detail::HwVec<detail::ApproachEntry>   approaches;
+  detail::HwVec<detail::AssetDirEntry>   assets;
 
   // Resident Set
   uint32_t persistentCount = 0;
@@ -402,6 +415,7 @@ class Book : public BookHeapHolder {
   const detail::HandoffEntry* findHandoff(uint16_t fromSeg, uint16_t toSeg, uint8_t kind, uint32_t id) const;
   const detail::ApproachEntry* findApproach(uint32_t nodeId) const;
   const detail::SegmentDirEntry* findSegDir(uint16_t segId) const;
+  const detail::AssetDirEntry* findAsset(HwAssetKind kind) const;
 
   HwStatus ensureSegmentActive(uint16_t segId);
   HwStatus preloadSegment(uint16_t segId);

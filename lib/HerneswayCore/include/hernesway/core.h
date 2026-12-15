@@ -36,9 +36,10 @@ namespace hernesway {
  * ========================================================================= */
 
 inline constexpr uint16_t HW_CORE_VERSION_MAJOR = 0;
-inline constexpr uint16_t HW_CORE_VERSION_MINOR = 3;
+inline constexpr uint16_t HW_CORE_VERSION_MINOR = 5;
 inline constexpr uint16_t HW_CONTRACT_VERSION   = 2;
 inline constexpr uint32_t HW_TURN_BACK_CACHE_CAP = 16;
+inline constexpr uint32_t HW_MAX_TRUSTED_KEYS    = 8;
 
 /* Named Save v2 read/write structural caps (enforced symmetrically in save & restore) */
 inline constexpr uint32_t HW_SAVE_MAX_RETURNS          = 1024;   /* Also bounded by book limitReturnDepth */
@@ -124,7 +125,19 @@ struct HwPlatform {
  * Defaults enforce the ESP32-S3 device profile budgets.
  */
 struct HwOpenConfig {
-  /** 32-byte Ed25519 public key used to verify the HWB2 manifest signature. */
+  /**
+   * Host-supplied list of trusted 32-byte Ed25519 public keys (up to HW_MAX_TRUSTED_KEYS).
+   * A book opens if its manifest signature verifies against ANY key in this list.
+   * The matching 0-based slot index is reported in HwBookInfo::verifiedKeySlot.
+   *
+   * Legacy single-key convenience: if trustedKeyCount == 0 and publicKey32 != nullptr,
+   * publicKey32 is treated as a single trusted key at slot 0.
+   * If trustedKeyCount == 0 and publicKey32 == nullptr (empty list), all books are refused.
+   */
+  const uint8_t* trustedKeys[HW_MAX_TRUSTED_KEYS] = {};
+  uint32_t       trustedKeyCount                  = 0;
+
+  /** Legacy single-key convenience (used only when trustedKeyCount == 0). */
   const uint8_t* publicKey32 = nullptr;
 
   /** If true, accept DEV_SIGNED books (allowed in S3 dev/WASM; false in release firmware). */
@@ -270,6 +283,37 @@ struct HwBookInfo {
   uint16_t  handoffCount      = 0;
   uint32_t  residentBytes     = 0;
   bool      devSigned         = false;
+  int8_t    verifiedKeySlot   = -1; /* 0-based index into trustedKeys that verified the manifest */
+};
+
+/** Embedded book asset kinds (HWB2 signed manifest asset directory). */
+enum class HwAssetKind : uint8_t {
+  Cover   = 1,
+  MapMara = 2,
+  MapSilk = 3,
+};
+
+/** Embedded book asset MIME types. */
+enum class HwAssetMime : uint8_t {
+  None      = 0,
+  ImageJpeg = 1,
+  ImagePng  = 2,
+};
+
+/**
+ * Metadata for an embedded book asset (signed in the HWB2 manifest).
+ * Core does not read or decode image bytes; the host reads [offset, offset+length)
+ * from the .hwb file and may verify integrity via verifyAssetSha256().
+ */
+struct HwAssetInfo {
+  bool        present    = false;
+  HwAssetKind kind       = HwAssetKind::Cover;
+  HwAssetMime mime       = HwAssetMime::None;
+  uint16_t    width      = 0;
+  uint16_t    height     = 0;
+  uint64_t    offset     = 0;
+  uint32_t    length     = 0;
+  uint8_t     sha256[32] = {};
 };
 
 /**
@@ -316,6 +360,28 @@ void closeBook(Book* book);
 
 /** Return immutable metadata from the opened book's Manifest. */
 HwStatus bookInfo(const Book* book, HwBookInfo* outInfo);
+
+/**
+ * Query an embedded asset directory entry by kind.
+ * If the book has no asset of `kind`, sets outInfo->present = false and returns Ok.
+ * Core does not read or decode the asset bytes.
+ */
+HwStatus bookAsset(const Book* book, HwAssetKind kind, HwAssetInfo* outInfo);
+
+/**
+ * Stream-verify an embedded asset's file bytes against its signed manifest SHA-256.
+ * Uses Book's pre-allocated I/O scratch buffer (zero heap allocations).
+ * Returns ErrInvalidArg if the asset is absent, ErrIo on read failure,
+ * or ErrBadChecksum if any byte does not match the signed digest.
+ */
+HwStatus verifyAssetSha256(const Book* book, HwAssetKind kind);
+
+/**
+ * Evaluate an asset's optional availability condition against the reading's
+ * furthest state (unaffected by turning back). Zero heap allocations.
+ * Sets *outAvailable = false if the asset is absent.
+ */
+HwStatus assetAvailable(const Reading* reading, HwAssetKind kind, bool* outAvailable);
 
 /* ========================================================================= *
  *  Reading Lifecycle                                                        *

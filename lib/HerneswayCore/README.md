@@ -4,11 +4,13 @@ A portable C++17 player for HWB2 interactive books. It is story-free: all
 behaviour comes from the book's data. Licence: MIT, copyright Paul A. Chappell
 (see `LICENSE`).
 
-Copied unchanged from the S3.11.1 hand-off bundle (`s4-bundle-8-1.zip`,
-SHA-256 `5e5944ac…51a0`): `core/include/hernesway/core.h`, `core/src/*`,
-`core/PROVENANCE.md`, and `hw_dev_pubkey.h` (as
-`include/hernesway/dev_pubkey.h`, the public half of the development signing
-key; no private key is in this repository).
+Copied unchanged from the S3.14 hand-off bundle (`s4-bundle-11.zip`,
+SHA-256 `e92e3563…f360`): `core/include/hernesway/core.h`, `core/src/*`,
+and `core/PROVENANCE.md`. `include/hernesway/dev_pubkey.h` (kept from the
+earlier bundles, with the same key bytes as the bundle's copy) is the public
+half of the development signing key. No private key is in this repository;
+the release firmware's production public keys are in
+`src/activities/reader/HerneswayKeys.h`.
 
 Provenance: see `PROVENANCE.md` (its `core/` paths are this folder; the
 bundle's `wasm/`, `tests/`, `tools/` and `Makefile` are not vendored here, and

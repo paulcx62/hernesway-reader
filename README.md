@@ -19,27 +19,33 @@ CrossPoint project. Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · 
 - **Readings:** a book can hold several readings. With two or more, opening the book lists them; End of Book
   offers "Begin a new reading". Saves live in `/hernesway/readings/<book-id>/` on the SD card. A damaged save
   is kept as `.old` and never deleted; a save that can't be read for another reason is left in place.
-- **Cover:** an image beside the book with the same name (`<name>.jpg`), or `cover.jpg`, is its cover on Home.
+- **Cover:** the cover inside the book shows on Home once the book has been opened. A book without one uses an
+  image beside it with the same name (`<name>.jpg`), or `cover.jpg`.
+- **The Land:** a map in the menu once the story has shown you one. A map that can be zoomed opens a quarter
+  at full size with a tap (Next and Prev move round the quarters; tap or Back shows it whole).
 - **Pack and Lexicon:** Pack lists what the explorer carries, with coin in words only. Less familiar words have a
   dotted underline the first time they appear; tapping one shows its definition, and the Lexicon lists the words met.
 - **Menu, Journal, sleep screen and "Last time…":** Home or Back opens a Hernesway menu (Continue reading,
-  Journal, Pack and Lexicon when there is something to show, Readings, Settings, Library); the device sleeps on a Hernesway screen with the Day and place; after
-  8 hours away a short recap from the journal comes first. For testing, an empty file `/hernesway/always-recap`
-  shows the recap on every opening of a reading past its first page.
+  Journal, Pack, The Land and Lexicon when there is something to show, Readings, Settings, Library); the device sleeps on a Hernesway screen with the Day and place; after
+  8 hours away a short recap from the journal comes first. In a development build, an empty file
+  `/hernesway/always-recap` shows the recap on every opening of a reading past its first page.
 
 ### What it needs
 
-- An Xteink X4 Pro (`x4pro` build). Other devices are untested.
-- A Hernesway book file. **Books are not in this repository and are not covered by its licence.** This
-  development firmware opens only books signed with the Hernesway development key.
+- An Xteink X4 Pro (`x4pro` development build, or `x4pro-gh_release`). Other devices are untested.
+- A Hernesway book file. **Books are not in this repository and are not covered by its licence.** Books are
+  signed: every build opens books signed with the Hernesway production keys. The development build
+  (`x4pro`) also opens books signed with the development key.
 
 ### Build and flash
 
 ```sh
 git clone --recursive https://github.com/paulcx62/hernesway-reader
 cd hernesway-reader
-pio run -e x4pro              # build
+pio run -e x4pro              # development build
 pio run -e x4pro -t upload    # flash over USB
+pio run -e x4pro-gh_release   # release build: production-signed books only
+pio run -e x4pro-gh_release -t upload
 ```
 
 Back up your device's flash before writing any firmware (see [Install firmware](#install-firmware) below).
