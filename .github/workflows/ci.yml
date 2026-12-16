@@ -99,8 +99,10 @@ jobs:
             asset: firmware.bin
           - env: sticky
             asset: firmware-sticky.bin
+          # Hernesway: the x4pro env is the development build (it also trusts the dev
+          # signing key). Releases come only from release.yml as hernesway-<version>-x4pro.bin.
           - env: x4pro
-            asset: firmware-x4pro.bin
+            asset: firmware-x4pro-DEV-ONLY.bin
           - env: x4c
             asset: firmware-x4c.bin
           - env: papermono

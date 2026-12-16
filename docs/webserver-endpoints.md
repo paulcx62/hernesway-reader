@@ -56,7 +56,8 @@ Response:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `version` | string | Firmware version |
+| `version` | string | CrossPoint base version (kept for plugins and tools) |
+| `hernesway` | string | Hernesway version (`1.0.0`; `1.0.0-dev` in development builds) |
 | `firmwareFamily` | string | Stable compatibility family; stock CrossPoint uses `crosspoint` |
 | `pluginApi` | number | Numeric plugin API level used for catalog compatibility |
 | `pluginCapabilities` | string | Comma-separated firmware capabilities used for catalog compatibility |

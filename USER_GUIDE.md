@@ -373,7 +373,7 @@ Side buttons, and Taps and gestures where supported by the device. See the
 
 - **Refresh Library** (**Settings → Library**): Rescan the SD card for books while preserving the arrival history of books already in the index.
 
-- **Check for updates**: Check for Crosspoint firmware updates over Wi-Fi. Firmware can also be updated without a USB connection by placing a `firmware.bin` file on the SD card. Neither option is available on the BOOX Picco, which is updated over USB. On the EEGO A4, installation progress updates in roughly 10% steps. The screen may flash once when the result appears.
+- **Check for Updates**: Check for Hernesway firmware updates over Wi-Fi (Hernesway's own releases only; it never offers upstream CrossPoint firmware). Firmware can also be updated without a USB connection by copying a firmware `.bin` file to the SD card and choosing it in **SD Card Firmware Update**. Neither option is available on the BOOX Picco, which is updated over USB. On the EEGO A4, installation progress updates in roughly 10% steps. The screen may flash once when the result appears.
 
 - **Plugins** (**Settings → Connectivity**): Enable or disable SD-card plugins. Clean installs start disabled; upgrades with existing plugins are kept enabled automatically. Disabling plugins leaves all plugin files on the SD card but stops plugin discovery and execution until they are enabled again.
   - Enabling plugins immediately adds **Plugins** to the Home screen, even when no plugins are installed yet. Sideloaded SD-card plugins work without Plugin Hub.
@@ -765,6 +765,9 @@ sit at the end of the last screen.
 - **A book that can't be opened** shows a message and a way back. A reading whose save is damaged is
   set aside as `rN.hws2.old` (or `.old2`, `.old3`…; never deleted) and leaves the list, and you can begin a new reading.
   If the save could not be read for another reason (for example, the card), it stays where it is: restart and try again.
+- **Version and updates:** Settings shows "Hernesway <version>"; About also shows the CrossPoint base.
+  **Check for Updates** offers only Hernesway releases. A CrossPoint `.bin` installed with SD Card Firmware
+  Update replaces Hernesway; your readings stay on the card.
 
 ## 5. Reader Menu
 

@@ -1,11 +1,16 @@
 name: Compile Release
 
-# Build and attach firmware only after a release is published. The release tag
-# supplies both the source revision and the version in each asset name.
+# Hernesway: build and attach the X4 Pro firmware after a release is published.
+# The release tag (v<version>) must match [hernesway] version in platformio.ini;
+# the tag supplies both the source revision and the version in the asset name,
+# hernesway-<version>-x4pro.bin, which is the name the on-device updater looks for.
+# workflow_dispatch builds the same release env from any ref as a workflow artifact
+# only (nothing is published), for a device check before tagging.
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,53 +22,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - release_env: gh_release
-            rc_env: gh_release_rc
-            device: x3-x4
-          - release_env: sticky-gh_release
-            rc_env: sticky-gh_release_rc
-            device: sticky
           - release_env: x4pro-gh_release
-            rc_env: x4pro-gh_release_rc
             device: x4pro
-          - release_env: x4c-gh_release
-            rc_env: x4c-gh_release_rc
-            device: x4c
-          - release_env: papermono-gh_release
-            rc_env: papermono-gh_release_rc
-            device: papermono
-          - release_env: metalio_eink4-gh_release
-            rc_env: metalio_eink4-gh_release_rc
-            device: metalio_eink4
-          - release_env: eego_a4-gh_release
-            rc_env: eego_a4-gh_release_rc
-            device: eego_a4
-          - release_env: picco-gh_release
-            rc_env: picco-gh_release_rc
-            device: picco
-          - release_env: onepage-gh_release
-            rc_env: onepage-gh_release_rc
-            device: onepage
-          - release_env: ws397-gh_release
-            rc_env: ws397-gh_release_rc
-            device: ws397
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.event.release.tag_name || github.ref }}
           submodules: recursive
 
       - name: Validate release version
+        if: github.event_name == 'release'
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
+          # Hernesway publishes full releases only; the on-device updater ignores pre-releases.
+          test "${{ github.event.release.prerelease }}" != "true"
           version="${RELEASE_TAG#v}"
-          configured_version="$(sed -n 's/^version = //p' platformio.ini | head -n1)"
-          if [ "${{ github.event.release.prerelease }}" = "true" ]; then
-            test "$version" = "${configured_version}rc"
-          else
-            test "$version" = "$configured_version"
-          fi
+          configured_version="$(sed -n '/^\[hernesway\]/,/^\[/s/^version = //p' platformio.ini | head -n1)"
+          echo "tag=${version} platformio.ini=${configured_version}"
+          test -n "$configured_version"
+          test "$version" = "$configured_version"
 
       - uses: actions/setup-python@v6
         with:
@@ -88,7 +67,7 @@ jobs:
 
       - name: Pin pioarduino core inside the platform penv
         env:
-          PIO_ENV: ${{ github.event.release.prerelease && matrix.rc_env || matrix.release_env }}
+          PIO_ENV: ${{ matrix.release_env }}
         run: |
           set -euo pipefail
           # Envs with custom_sdkconfig run a nested `pio run` from
@@ -100,7 +79,7 @@ jobs:
 
       - name: Build CrossPoint
         env:
-          PIO_ENV: ${{ github.event.release.prerelease && matrix.rc_env || matrix.release_env }}
+          PIO_ENV: ${{ matrix.release_env }}
           # Enrollment gate for the LCP service: official releases carry this
           # key, self-builds do not (and lose only LCP). Rotate per release by
           # updating the repo secret; retire old values in the service's
@@ -115,22 +94,26 @@ jobs:
       - name: Prepare firmware asset
         id: asset
         env:
-          PIO_ENV: ${{ github.event.release.prerelease && matrix.rc_env || matrix.release_env }}
+          PIO_ENV: ${{ matrix.release_env }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          version="${RELEASE_TAG#v}"
-          asset="crosspoint-${version}-${{ matrix.device }}.bin"
+          if [ -n "$RELEASE_TAG" ]; then
+            version="${RELEASE_TAG#v}"
+          else
+            version="$(sed -n '/^\[hernesway\]/,/^\[/s/^version = //p' platformio.ini | head -n1)-check-$(git rev-parse --short=7 HEAD)"
+          fi
+          asset="hernesway-${version}-${{ matrix.device }}.bin"
           cp ".pio/build/${PIO_ENV}/firmware.bin" "$asset"
           echo "name=$asset" >> "$GITHUB_OUTPUT"
 
       - name: Prepare license asset
-        if: matrix.device == 'x3-x4'
+        if: matrix.device == 'x4pro'
         env:
-          PIO_ENV: ${{ github.event.release.prerelease && matrix.rc_env || matrix.release_env }}
+          PIO_ENV: ${{ matrix.release_env }}
         run: python3 scripts/build_release_license.py --env "$PIO_ENV" --output dist/LICENSE
 
       - name: Stage license asset
-        if: matrix.device == 'x3-x4'
+        if: matrix.device == 'x4pro'
         uses: actions/upload-artifact@v6
         with:
           name: release-license
@@ -144,11 +127,12 @@ jobs:
           name: ${{ steps.asset.outputs.name }}
           path: ${{ steps.asset.outputs.name }}
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
           compression-level: 0
 
   publish-release:
     needs: build-release
+    if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -157,7 +141,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: crosspoint-*.bin
+          pattern: hernesway-*.bin
           merge-multiple: true
 
       - name: Download license asset
@@ -171,11 +155,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
+          set -euo pipefail
           version="${RELEASE_TAG#v}"
-          for device in x3-x4 sticky x4pro x4c papermono metalio_eink4 eego_a4 picco onepage ws397; do
-            test -f "dist/crosspoint-${version}-${device}.bin"
-          done
-          test "$(find dist -maxdepth 1 -type f -name 'crosspoint-*.bin' | wc -l)" -eq 10
+          test -f "dist/hernesway-${version}-x4pro.bin"
+          test "$(find dist -maxdepth 1 -type f -name 'hernesway-*.bin' | wc -l)" -eq 1
           test -s dist/LICENSE
-          gh release upload "$RELEASE_TAG" dist/crosspoint-*.bin dist/LICENSE \
+          (cd dist && sha256sum "hernesway-${version}-x4pro.bin" LICENSE > SHA256SUMS)
+          cat dist/SHA256SUMS
+          gh release upload "$RELEASE_TAG" "dist/hernesway-${version}-x4pro.bin" dist/LICENSE dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --clobber

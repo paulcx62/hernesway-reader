@@ -22,11 +22,11 @@ Keep these sources and this license file available with the firmware downloads.
 
 To build the same source revision:
 
-1. Clone the repository with `git clone --recursive https://github.com/crosspoint-reader/crosspoint-reader.git`.
-2. Select the release tag with `git checkout <release-tag>`.
+1. Clone the repository with `git clone --recursive https://github.com/paulcx62/hernesway-reader.git`.
+2. Select the release tag (for example `v1.0.0`) with `git checkout <release-tag>`.
 3. Download the matching SDK with `git submodule update --init --recursive`.
 4. Follow `docs/contributing/getting-started.md` for the build tools.
-5. Build the required device with `pio run -e <environment>`.
+5. Build the X4 Pro release with `pio run -e x4pro-gh_release`.
 
 `platformio.ini` selects the platform, dependency versions, build flags, and patch scripts.
 The source packages listed in the release file include third-party code that the GitHub source archive omits.
@@ -73,10 +73,11 @@ Keep these questions separate from the notice changes.
 
 ## Release files
 
-Run `python3 scripts/build_release_license.py --env <environment> --output <path>` after the firmware build.
+Run `python3 scripts/build_release_license.py --env x4pro-gh_release --repository paulcx62/hernesway-reader --output <path>`
+after the firmware build.
 The script reads the installed dependency notices and writes one release `LICENSE` file.
 It does not download packages or create another source archive.
 
-For the final release, the workflow attaches the license file beside the firmware files.
-Manual release candidate builds upload one firmware ZIP per device.
+For a release, the workflow attaches the license file and `SHA256SUMS` beside the firmware file.
+A manual (workflow_dispatch) run builds the same firmware as a workflow artifact only, for checking on a device.
 The web footer links to the license information in this repository.

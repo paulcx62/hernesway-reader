@@ -44,6 +44,7 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
+#include "HerneswayVersion.h"
 #include "KOReaderCredentialStore.h"
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
@@ -879,7 +880,7 @@ void setup() {
     SETTINGS.doublePwrBtn = CrossPointSettings::IGNORE;
   }
 
-  LOG_DBG("MAIN", "Starting CrossPoint version " CROSSPOINT_VERSION);
+  LOG_DBG("MAIN", "Starting " HERNESWAY_VERSION_LABEL " (CrossPoint " CROSSPOINT_VERSION ")");
 
   // Apply a switch moved during sleep before the first paint, so the wake
   // screen does not draw in the old night mode and then repaint.

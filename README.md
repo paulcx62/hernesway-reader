@@ -5,7 +5,8 @@
 Hernesway Reader is a community fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)
 that adds a reader for *Hernesway* interactive books (`.hwb`) on the **Xteink X4 Pro**. Everything else is
 CrossPoint, and the rest of this README is CrossPoint's own. Please take Hernesway issues here, not to the
-CrossPoint project. Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · [hernesway.uk](https://hernesway.uk)
+CrossPoint project. To install or update Hernesway, see [Install and updates](#install-and-updates) below.
+Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · [hernesway.uk](https://hernesway.uk)
 
 ### What it adds
 
@@ -32,10 +33,30 @@ CrossPoint project. Contact: [hello@hernesway.uk](mailto:hello@hernesway.uk) · 
 
 ### What it needs
 
-- An Xteink X4 Pro (`x4pro` development build, or `x4pro-gh_release`). Other devices are untested.
+- An Xteink X4 Pro with the Hernesway firmware: the release file `hernesway-<version>-x4pro.bin` (see
+  [Install and updates](#install-and-updates)), or a build of `x4pro-gh_release` or the `x4pro` development env.
+  Other devices are untested.
 - A Hernesway book file. **Books are not in this repository and are not covered by its licence.** Books are
   signed: every build opens books signed with the Hernesway production keys. The development build
   (`x4pro`) also opens books signed with the development key.
+
+### Install and updates
+
+- **Install:** download `hernesway-<version>-x4pro.bin` from this repository's
+  [Releases](https://github.com/paulcx62/hernesway-reader/releases), connect the X4 Pro over USB-C, go to
+  https://crosspointreader.com/#flash-tools, choose the Xteink X4Pro, click "Custom .bin" and upload the file.
+  Then copy the book (`.hwb`, from [hernesway.uk](https://hernesway.uk)) onto the SD card.
+- **Version:** the main Settings screen shows "Hernesway <version>" at the top, as does the start-up screen.
+  Settings → System → About shows it with the CrossPoint base it is built on.
+- **Check for Updates** (Settings → System, needs Wi-Fi) looks only at Hernesway's own releases here (asset
+  `hernesway-<version>-x4pro.bin`, tag `v<version>`), never at upstream CrossPoint, whose firmware would replace
+  Hernesway.
+- **Going back to CrossPoint:** flash an official CrossPoint release with the same web installer, or copy
+  CrossPoint's X4 Pro `.bin` to the SD card and choose it in Settings → System → SD Card Firmware Update (this is
+  also the way back on a USB-locked unit). Readings stay on the SD card.
+- **Not supported:** LCP-protected store books, which need an official CrossPoint release build.
+- **Releases** are built by GitHub Actions (`.github/workflows/release.yml`) from the release tag, with
+  `LICENSE` and `SHA256SUMS` attached. The CI `firmware-x4pro-DEV-ONLY.bin` artifact is a development build.
 
 ### Build and flash
 

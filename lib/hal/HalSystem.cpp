@@ -186,6 +186,12 @@ std::string getPanicInfo(bool full) {
     std::string info;
 
     info += "CrossPoint version: " CROSSPOINT_VERSION;
+#ifdef HERNESWAY_VERSION
+    info += "\nHernesway version: " HERNESWAY_VERSION;
+#if defined(HERNESWAY_DEV) && HERNESWAY_DEV
+    info += "-dev";
+#endif
+#endif
     // A lockup or hardware watchdog resets without running any panic hook, so
     // the reason and stack come back empty; the reset cause is then the only
     // way to tell those apart from a true panic.
